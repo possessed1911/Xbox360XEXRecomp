@@ -81,3 +81,26 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 - [XenonRecomp](https://github.com/hedge-dev/XenonRecomp) for the overridable function layout and instruction hooks this follows.
 - [toml++](https://github.com/marzer/tomlplusplus) for the configs, [Dear ImGui](https://github.com/ocornut/imgui) for the settings overlay, [SDL](https://github.com/libsdl-org/SDL) for the window, input and controllers and [FFmpeg](https://ffmpeg.org)'s libavcodec for decoding XMA.
+
+## Fork Additions & Tweaks (`aats-xdk-5632`)
+
+Changes and enhancements added in this fork on top of upstream `Xbox360XEXRecomp`:
+
+### XDK & Recompiler
+- **XDK `5632` Support** - Added `xdk/5632/layout.toml` and `xdk/5632/signatures.toml`.
+- **Win64 `setjmp`/`longjmp` Fix** - Replaced `__builtin_setjmp`/`__builtin_longjmp` on Win64 (`x86_64`) with a custom naked `ppc_jump_save` / `Win64JumpRestore` implementation in `runtime/xdk/setjmp.cpp` and 16-byte aligned jump buffers in `tools/recomp/codegen_emit.cpp`.
+- **Game Code Builder** - Updated `runtime/app/game_code.cpp` and `runtime/app/settings.cpp` for improved recompilation/loading and new host settings.
+
+### Direct3D 12 & Graphics
+- **Multi-Lane Draw Batching** - Added `DrawBatchLanes` / `DrawBatchRun` in `runtime/gpu/backend.h` and `runtime/gpu/d3d12.cpp` to record draw batches across parallel worker lanes.
+- **HDR10 Output** - Added `R10G10B10A2` PQ BT.2020 HDR10 swapchain support (`hdr`, `hdr_peak_nits`, `hdr_paper_white` in `app::Settings`, plus `app::GetHdrInfo` / `SetHdrInfo`).
+- **Performance Profiler** - Added `gpu::PerfStats` and `gpu::g_perf_overlay` for live frame, CPU/GPU thread, draw, barrier, and upload metrics.
+- **Format & D3D9 Coverage** - Expanded Xenos format conversions (`runtime/gpu/xenos_format.cpp`), shader/extension hooks (`runtime/gpu/shaders.cpp`, `runtime/gpu/ext.h`), and D3D9 API handling (`runtime/xdk/d3d9.cpp`).
+
+### Kernel, XAM & Networking
+- **Kernel** - Added `SignalAndWait` (`runtime/kernel/objects.cpp`), console defaults in `ExGetXConfigSetting` (`runtime/kernel/xboxkrnl.cpp`), and empty-mask handling in `NtQueryDirectoryFile` (`runtime/kernel/files.cpp`).
+- **XAM & Achievements** - Added `XamEnumerate` custom writer support, `XamShowAchievementsUI`, `XamShowMarketplaceUI`, `XamShowMessageComposeUI`, `XamShowCustomPlayerListUI`, `XamShowMessageBoxUI`, and full achievement detail enumeration (`runtime/xam/user.cpp`, `runtime/xam/xam.cpp`).
+- **System Link & Profile Settings** - Added `lan_ip` (adapter override for LAN/XLink Kai), `gamertag`, and `live_signin` (`runtime/app/app.h`, `runtime/xam/net.cpp`).
+
+### Audio
+- **XAudio & Effect Registration** - Expanded XAudio engine/voice handling (`runtime/xdk/xaudio.cpp`) and added `xaudio::RegisterEffect` (`runtime/xdk/xaudio.h`) for registering external guest effect tables.
