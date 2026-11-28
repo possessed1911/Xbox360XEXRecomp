@@ -5,6 +5,7 @@
 #include <set>
 #include <thread>
 
+#include "app/app.h"
 #include "kernel/exports.h"
 
 namespace kernel {
@@ -169,11 +170,76 @@ KERNEL_EXPORT(0x28, HalReturnToFirmware) {
 // the title's own notification list runs at its exit, which the host does not reach
 KERNEL_EXPORT(0x15, ExRegisterTitleTerminateNotification) { return 0; }
 
-// settings: every one reads as zero until a title needs a value, the request is reported
+// settings: returns known Xbox 360 console defaults (widescreen, language, AV region), falling back to zero
 KERNEL_EXPORT(0x10, ExGetXConfigSetting) {
     uint16_t category = uint16_t(a[0]);
     uint16_t setting = uint16_t(a[1]);
     uint32_t size = a[3] & 0xFFFF;
+    uint16_t req = 0;
+    uint32_t val = 0;
+    bool known = false;
+    if (category == 0x0002 && setting == 0x0002) {
+        req = 4;
+        val = 0x00001000u;  // AV_REGION: USA/Canada
+        known = true;
+    } else if (category == 0x0003) {
+        switch (setting) {
+            case 0x0001:
+            case 0x0002:
+            case 0x0003:
+            case 0x0004:
+            case 0x0005:
+            case 0x0006:
+            case 0x0007:
+                req = 4;
+                val = 0u;
+                known = true;
+                break;
+            case 0x0009:
+                req = 4;
+                val = app::BootLanguage();
+                known = true;
+                break;
+            case 0x000A:
+                req = 4;
+                val = app::Widescreen() ? 0x00040000u : 0u;  // VIDEO_FLAGS: widescreen
+                known = true;
+                break;
+            case 0x000B:
+                req = 4;
+                val = 0x00010001u;  // AUDIO_FLAGS
+                known = true;
+                break;
+            case 0x000C:
+                req = 4;
+                val = 0x00000040u;  // RETAIL_FLAGS
+                known = true;
+                break;
+            case 0x000E:
+                req = 1;
+                val = 103u;  // COUNTRY: United States
+                known = true;
+                break;
+            case 0x0019:
+                req = 1;
+                val = 0x03u;  // PC_FLAGS: XBLAllowed | XBLMembershipCreationAllowed
+                known = true;
+                break;
+            default:
+                break;
+        }
+    }
+    if (known) {
+        if (a[2]) {
+            if (size < req) return kBufferTooSmall;
+            if (req == 4) W32(a[2], val);
+            else W8(a[2], uint8_t(val));
+        } else if (size) {
+            return kInvalidParameter;
+        }
+        if (a[4]) W16(a[4], req);
+        return kSuccess;
+    }
     static std::mutex lock;
     static std::set<uint32_t> seen;
     {
@@ -213,6 +279,10 @@ KERNEL_EXPORT(0xB4, KfReleaseSpinLock) {
 KERNEL_EXPORT(0x4D, KeAcquireSpinLockAtRaisedIrql) {
     AcquireSpinLock(a[0]);
     return 0;
+}
+
+KERNEL_EXPORT(0xAE, KeTryToAcquireSpinLockAtRaisedIrql) {
+    return AtomicCompareSwap32(a[0], 0, Me()) ? 1 : 0;
 }
 
 KERNEL_EXPORT(0x89, KeReleaseSpinLockFromRaisedIrql) {
@@ -504,6 +574,14 @@ KERNEL_EXPORT(0xFD, NtWaitForSingleObjectEx) {
     return Wait({o}, false, TimeoutOf(a[3]), a[2] & 0xFF);
 }
 
+// (signal handle, wait handle, mode, alertable, timeout)
+KERNEL_EXPORT(0xFB, NtSignalAndWaitForSingleObjectEx) {
+    ObjectRef sig = FromHandle(a[0]);
+    ObjectRef wait = FromHandle(a[1]);
+    if (!sig || !wait) return kInvalidHandle;
+    return SignalAndWait(std::move(sig), std::move(wait), TimeoutOf(a[4]), a[3] & 0xFF);
+}
+
 // (count, handles, wait type, mode, alertable, timeout): wait type 0 waits for all
 KERNEL_EXPORT(0xFE, NtWaitForMultipleObjectsEx) {
     std::vector<ObjectRef> objs;
@@ -750,6 +828,22 @@ KERNEL_EXPORT(0x194, XexCheckExecutablePrivilege) {
 KERNEL_EXPORT(0x1FF, XAudioGetSpeakerConfig) {
     constexpr uint32_t kDolbyDigital = 0x10000;  // XAUDIOSPEAKERCONFIG_DIGITAL_DOLBYDIGITAL
     if (a[0]) W32(a[0], kDolbyDigital);
+    return kSuccess;
+}
+
+// kernel audio render driver stubs (host XAudio HLE handles mixing)
+KERNEL_EXPORT(0x1F3, XAudioRegisterRenderDriverClient) {
+    if (a[1]) W32(a[1], 1);
+    return kSuccess;
+}
+KERNEL_EXPORT(0x1F4, XAudioUnregisterRenderDriverClient) { return kSuccess; }
+KERNEL_EXPORT(0x1F5, XAudioSubmitRenderDriverFrame) { return kSuccess; }
+KERNEL_EXPORT(0x1F7, XAudioGetVoiceCategoryVolumeChangeMask) {
+    if (a[1]) W32(a[1], 0);
+    return kSuccess;
+}
+KERNEL_EXPORT(0x1F8, XAudioGetVoiceCategoryVolume) {
+    if (a[1]) W32(a[1], 0x3F800000u);  // 1.0f
     return kSuccess;
 }
 

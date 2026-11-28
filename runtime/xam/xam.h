@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -32,7 +33,8 @@ enum : uint32_t {
 
 constexpr uint32_t kUserIndexNone = 0xFF;
 constexpr uint64_t kOfflineXuid = 0xE000000000000001ull;
-inline constexpr char kGamertag[] = "Player";  // the offline profile's
+inline constexpr char kGamertag[] = "Player";  // the offline profile's fallback
+std::string Gamertag();
 
 // XOVERLAPPED: the result is written, the event set and the completion routine queued, before the call returns
 // ERROR_IO_PENDING; without one the result is the return value
@@ -43,6 +45,7 @@ struct Enumerator : kernel::Object {
     uint32_t item_size = 0;
     uint32_t per_call = 1;
     std::vector<std::vector<uint8_t>> items;
+    std::function<uint32_t(uint32_t guest_buf, uint32_t buf_size, uint32_t& count)> write;
     size_t next = 0;
     Enumerator() : kernel::Object(kernel::ObjType::Other) {}
 };

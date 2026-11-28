@@ -1,9 +1,26 @@
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <mutex>
 
+#include "app/app.h"
 #include "xam/xam.h"
+
+namespace xam {
+
+std::string Gamertag() {
+    std::string tag;
+    {
+        std::lock_guard lock(app::UiLock());
+        tag = app::Get().gamertag;
+    }
+    if (tag.empty()) return kGamertag;
+    if (tag.size() > 15) tag.resize(15);
+    return tag;
+}
+
+}  // namespace xam
 
 namespace kernel {
 
@@ -12,6 +29,7 @@ using namespace xam;
 namespace {
 
 constexpr uint32_t kSignedInLocally = 1;
+constexpr uint32_t kSignedInToLive = 2;
 
 bool SignedIn(uint32_t user) { return user == 0; }
 
@@ -24,21 +42,26 @@ XAM_EXPORT(0x20A, XamUserGetXUID) {
     return kErrorSuccess;
 }
 
-XAM_EXPORT(0x210, XamUserGetSigninState) { return SignedIn(a[0]) ? kSignedInLocally : 0; }
+XAM_EXPORT(0x210, XamUserGetSigninState) {
+    return SignedIn(a[0]) ? (app::Get().live_signin ? kSignedInToLive : kSignedInLocally) : 0;
+}
 
-// (user, buffer, size): the offline profile's gamertag
+// (user, buffer, size): the profile's gamertag
 XAM_EXPORT(0x20E, XamUserGetName) {
     if (!SignedIn(a[0])) return kErrorNoSuchUser;
-    uint32_t n = std::min<uint32_t>(a[2], sizeof(kGamertag));
-    std::memcpy(HostPtr(a[1]), kGamertag, n);
-    if (n) W8(a[1] + n - 1, 0);
+    if (!a[1] || !a[2]) return kErrorInvalidParameter;
+    const std::string tag = xam::Gamertag();
+    uint32_t max_chars = std::min<uint32_t>(a[2], 16u) - 1u;
+    uint32_t copy_len = std::min<uint32_t>(uint32_t(tag.size()), max_chars);
+    std::memcpy(HostPtr(a[1]), tag.data(), copy_len);
+    W8(a[1] + copy_len, 0);
     return kErrorSuccess;
 }
 
-// (user, privilege, result out): an offline profile has no parental limits
+// (user, privilege, result out): no parental limits
 XAM_EXPORT(0x212, XamUserCheckPrivilege) {
-    if (!SignedIn(a[0])) return kErrorNoSuchUser;
-    W32(a[2], 1);
+    if (a[0] != kUserIndexNone && !SignedIn(a[0])) return kErrorNoSuchUser;
+    if (a[2]) W32(a[2], 1);
     return kErrorSuccess;
 }
 
@@ -48,13 +71,99 @@ XAM_EXPORT(0x213, XamUserAreUsersFriends) {
     return Complete(a[4], kErrorSuccess);
 }
 
-// lists none: achievements.cpp keeps them for the game's own UI
 // (title, user, XUID, flags, offset, count, buffer size out, handle out)
 XAM_EXPORT(0x2EE, XamUserCreateAchievementEnumerator) {
-    constexpr uint32_t kAchievementDetails = 0x1C;
+    constexpr uint32_t kDetailsBytes = 0x24;
+    constexpr uint32_t kStringBytes = 464;
+    constexpr uint32_t kAchievedFlags = 0x00030000u;
+    uint32_t user = a[1];
+    uint32_t flags = a[3];
+    uint32_t offset = a[4];
+    uint32_t count = a[5];
+    if (user >= 4 || !count || !a[7]) return kErrorInvalidParameter;
+
+    uint32_t entry_size = kDetailsBytes + ((flags & 7u) ? kStringBytes : 0u);
+    if (a[6]) W32(a[6], entry_size * count);
+
+    std::vector<Achievement> list = xam::Achievements();
+    size_t cur = std::min<size_t>(offset, list.size());
+
     auto e = std::make_shared<Enumerator>();
-    e->item_size = kAchievementDetails;
-    if (a[6]) W32(a[6], std::max(a[5], 1u) * kAchievementDetails);
+    e->item_size = entry_size;
+    e->per_call = count;
+    e->write = [list = std::move(list), flags, count, cur, entry_size](uint32_t guest_buf, uint32_t buf_size,
+                                                                        uint32_t& written) mutable -> uint32_t {
+        if (!guest_buf || buf_size < entry_size) return kErrorInsufficientBuffer;
+        size_t avail = cur < list.size() ? list.size() - cur : 0;
+        size_t n = std::min<size_t>({avail, count, buf_size / entry_size});
+        if (!n) {
+            written = 0;
+            return kErrorNoMoreFiles;
+        }
+        std::memset(HostPtr(guest_buf), 0, n * kDetailsBytes);
+        uint32_t str_va = guest_buf + uint32_t(n * kDetailsBytes);
+        uint32_t str_end = guest_buf + buf_size;
+
+        auto write_utf16 = [&](const std::string& s) -> uint32_t {
+            std::vector<uint16_t> u16;
+            u16.reserve(s.size() + 1);
+            for (size_t i = 0; i < s.size();) {
+                uint8_t c = uint8_t(s[i]);
+                uint32_t cp = '?';
+                if (c < 0x80) {
+                    cp = c;
+                    i += 1;
+                } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+                    cp = ((c & 0x1Fu) << 6) | (uint8_t(s[i + 1]) & 0x3Fu);
+                    i += 2;
+                } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+                    cp = ((c & 0x0Fu) << 12) | ((uint8_t(s[i + 1]) & 0x3Fu) << 6) | (uint8_t(s[i + 2]) & 0x3Fu);
+                    i += 3;
+                } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+                    cp = ((c & 0x07u) << 18) | ((uint8_t(s[i + 1]) & 0x3Fu) << 12) |
+                         ((uint8_t(s[i + 2]) & 0x3Fu) << 6) | (uint8_t(s[i + 3]) & 0x3Fu);
+                    i += 4;
+                } else {
+                    i += 1;
+                }
+                if (cp <= 0xFFFFu) {
+                    u16.push_back(uint16_t(cp));
+                } else {
+                    cp -= 0x10000u;
+                    u16.push_back(uint16_t(0xD800u + (cp >> 10)));
+                    u16.push_back(uint16_t(0xDC00u + (cp & 0x3FFu)));
+                }
+            }
+            u16.push_back(0);
+            uint32_t bytes = uint32_t(u16.size() * sizeof(uint16_t));
+            if (str_va > str_end || bytes > str_end - str_va) return 0;
+            uint32_t out_va = str_va;
+            for (uint16_t ch : u16) {
+                W16(str_va, ch);
+                str_va += 2;
+            }
+            return out_va;
+        };
+
+        for (size_t i = 0; i < n; i++, cur++) {
+            const Achievement& ach = list[cur];
+            uint32_t at = guest_buf + uint32_t(i * kDetailsBytes);
+            W32(at + 0x00, ach.id);
+            W32(at + 0x04, (flags & 1u) ? write_utf16(ach.name) : 0u);
+            W32(at + 0x08, (flags & 2u) ? write_utf16(ach.description) : 0u);
+            W32(at + 0x0C, (flags & 4u) ? write_utf16(ach.locked_description) : 0u);
+            W32(at + 0x10, ach.image);
+            W32(at + 0x14, ach.gamerscore);
+            if (ach.unlocked) {
+                uint64_t ft = (ach.unlocked + 11644473600ull) * 10000000ull;
+                W32(at + 0x18, uint32_t(ft & 0xFFFFFFFFu));
+                W32(at + 0x1C, uint32_t(ft >> 32));
+                W32(at + 0x20, kAchievedFlags);
+            }
+        }
+        written = uint32_t(n);
+        return kErrorSuccess;
+    };
     W32(a[7], NewEnumerator(e));
     return kErrorSuccess;
 }

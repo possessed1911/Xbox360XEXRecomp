@@ -285,8 +285,14 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #ifndef XDK_XAudioVoiceSlot_Release
 #define XDK_XAudioVoiceSlot_Release 0xFFFFFFFFu
 #endif
+#ifndef XDK_XAudioVoiceSlot_GetEffectState
+#define XDK_XAudioVoiceSlot_GetEffectState 0xFFFFFFFFu
+#endif
 #ifndef XDK_XAudioVoiceSlot_SetEffectState
 #define XDK_XAudioVoiceSlot_SetEffectState 0xFFFFFFFFu
+#endif
+#ifndef XDK_XAudioVoiceSlot_GetEffectParam
+#define XDK_XAudioVoiceSlot_GetEffectParam 0xFFFFFFFFu
 #endif
 #ifndef XDK_XAudioVoiceSlot_SetEffectParam
 #define XDK_XAudioVoiceSlot_SetEffectParam 0xFFFFFFFFu

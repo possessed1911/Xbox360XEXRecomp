@@ -149,11 +149,12 @@ struct Level {
     uint32_t rows_blocks;   // rows in memory
     uint32_t address;
     uint32_t face_stride;  // bytes from one cube face or slice to the next
-    uint32_t x = 0;  // blocks in from the address, for a level 0 stored in the packed mip tail
+    uint32_t x = 0;  // blocks in from the address, for a level stored in the packed mip tail
     uint32_t y = 0;
+    uint32_t z = 0;  // slices in from the address, for a 3D level stored in the packed mip tail
 };
 
-// level 0 and the mips before the packed tail; the tail is left to the levels above it (MaxLOD stops there)
+// level 0 and all mip levels up to mip_max, including levels packed into the shared 16x16 tail tile
 std::vector<Level> Levels(const TextureFetch& t);
 
 // one face or slice of a level as host rows: untiled, byte order fixed, converted; row_pitch is its row size

@@ -47,6 +47,12 @@ XAM_EXPORT(0x250, XamEnumerate) {
     ObjectRef o = FromHandle(a[0]);
     auto* e = dynamic_cast<Enumerator*>(o.get());
     if (!e) return kInvalidHandle;
+    if (e->write) {
+        uint32_t count = 0;
+        uint32_t result = e->write(a[2], a[3], count);
+        if (a[4]) W32(a[4], count);
+        return Complete(a[5], result, count);
+    }
     uint32_t fit = e->item_size ? a[3] / e->item_size : 0;
     uint32_t count = uint32_t(std::min<size_t>({e->per_call, fit, e->items.size() - e->next}));
     for (uint32_t i = 0; i < count; i++) {
@@ -281,7 +287,22 @@ XAM_EXPORT(0x2BF, XamShowFriendsUI) {
     return kErrorSuccess;
 }
 
+XAM_EXPORT(0x2C5, XamShowAchievementsUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
 XAM_EXPORT(0x2C6, XamShowPlayerReviewUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2C7, XamShowMarketplaceUI) {
+    ShowUi();
+    return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2CC, XamShowMessageComposeUI) {
     ShowUi();
     return kErrorSuccess;
 }
@@ -289,6 +310,11 @@ XAM_EXPORT(0x2C6, XamShowPlayerReviewUI) {
 XAM_EXPORT(0x2D5, XamShowGamerCardUIForXUID) {
     ShowUi();
     return kErrorSuccess;
+}
+
+XAM_EXPORT(0x2E6, XamShowCustomPlayerListUI) {
+    ShowUi();
+    return Complete(a[11], kErrorSuccess);
 }
 
 // (user, flags, default text, title, description, result, result length, overlapped): the default text
@@ -326,6 +352,13 @@ std::string ReadWideText(uint32_t va) {
 }  // namespace
 
 // (user, title, text, button count, buttons, focus button, flags, result out, overlapped): the focused button
+XAM_EXPORT(0x2CA, XamShowMessageBoxUI) {
+    LOGR("message box: %s: %s, answered with button %u", ReadWideText(a[1]).c_str(), ReadWideText(a[2]).c_str(), a[5]);
+    ShowUi();
+    if (a[7]) W32(a[7], a[5]);
+    return Complete(a[8], kErrorSuccess);
+}
+
 XAM_EXPORT(0x2DC, XamShowMessageBoxUIEx) {
     LOGR("message box: %s: %s, answered with button %u", ReadWideText(a[1]).c_str(), ReadWideText(a[2]).c_str(), a[5]);
     ShowUi();

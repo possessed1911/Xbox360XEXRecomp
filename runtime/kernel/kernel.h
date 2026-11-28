@@ -160,6 +160,7 @@ std::mutex& DispatchLock();
 void SignalChanged();  // wakes every waiter, caller holds the lock
 void SetSignal(Object& o, int32_t v);
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout_100ns, bool alertable);
+uint32_t SignalAndWait(ObjectRef sig, ObjectRef wait, int64_t timeout_100ns, bool alertable);
 int32_t SetEvent(Object& o);
 int32_t ResetEvent(Object& o);
 int32_t ReleaseSemaphore(Object& o, int32_t count, uint32_t& status);

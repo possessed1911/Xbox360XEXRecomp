@@ -14,7 +14,7 @@ inline constexpr bool kDebug = true;
 
 // XEX_PERF set: perf log lines once a second and the read-backs named
 inline bool Perf() {
-    static const bool on = kDebug && std::getenv("XEX_PERF") != nullptr;
+    static const bool on = std::getenv("XEX_PERF") != nullptr;
     return on;
 }
 

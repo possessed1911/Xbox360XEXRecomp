@@ -104,6 +104,21 @@ bool Private(uint32_t a) {
 
 uint64_t NatKey(uint32_t address, uint16_t port) { return uint64_t(address) << 16 | port; }
 
+uint32_t TrimAndResolveIpv4(std::string text) {
+    text.erase(0, text.find_first_not_of(" \t\r\n"));
+    text.erase(text.find_last_not_of(" \t\r\n") + 1);
+    if (text.empty()) return 0;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    addrinfo* res = nullptr;
+    uint32_t address = 0;
+    if (getaddrinfo(text.c_str(), nullptr, &hints, &res) == 0) {
+        address = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
+        freeaddrinfo(res);
+    }
+    return address;
+}
+
 // the F10 join address, resolved when it changes; 0 for none
 uint32_t JoinAddress() {
     static std::mutex m;
@@ -114,19 +129,12 @@ uint32_t JoinAddress() {
         std::lock_guard ui(app::UiLock());
         text = app::Get().join_ip;
     }
-    text.erase(0, text.find_first_not_of(" \t"));
-    text.erase(text.find_last_not_of(" \t") + 1);
+    text.erase(0, text.find_first_not_of(" \t\r\n"));
+    text.erase(text.find_last_not_of(" \t\r\n") + 1);
     std::lock_guard lock(m);
     if (text == last) return address;
     last = text;
-    address = 0;
-    addrinfo hints{};
-    hints.ai_family = AF_INET;
-    addrinfo* res = nullptr;
-    if (!text.empty() && getaddrinfo(text.c_str(), nullptr, &hints, &res) == 0) {
-        address = reinterpret_cast<sockaddr_in*>(res->ai_addr)->sin_addr.s_addr;
-        freeaddrinfo(res);
-    }
+    address = TrimAndResolveIpv4(text);
     if (!text.empty()) LOGR("net: join %s is %s", text.c_str(), address ? Ip(address).c_str() : "not found");
     return address;
 }
@@ -155,7 +163,20 @@ void Init() {
         WSADATA wsa;
         WSAStartup(MAKEWORD(2, 2), &wsa);
         g_instance = app::Instance();
-        g_local = g_instance ? htonl(0x7F000000u | uint32_t(g_instance)) : PrimaryAddress();
+        if (g_instance) {
+            g_local = htonl(0x7F000000u | uint32_t(g_instance));
+        } else {
+            std::string lan_text;
+            {
+                std::lock_guard ui(app::UiLock());
+                lan_text = app::Get().lan_ip;
+            }
+            uint32_t override_ip = TrimAndResolveIpv4(lan_text);
+            if (!lan_text.empty() && !override_ip) {
+                LOGR("net: lan_ip '%s' did not resolve; falling back to primary route", lan_text.c_str());
+            }
+            g_local = override_ip ? override_ip : PrimaryAddress();
+        }
         LOGR("net: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
         std::thread(Pump).detach();
     });
@@ -830,7 +851,7 @@ XAM_EXPORT(0x35, NetDll_XNetRandom) {
 XAM_EXPORT(0x36, NetDll_XNetCreateKey) {
     Random(a[1], 8);
     Random(a[2], 16);
-    W8(a[1], R8(a[1]) & 0x0F);  // the system link key id type
+    W8(a[1], (R8(a[1]) & 0x0F) | 0xE0);  // the system link key id type (0xE0)
     return 0;
 }
 
@@ -863,7 +884,17 @@ XAM_EXPORT(0x39, NetDll_XNetXnAddrToInAddr) {
     return 0;
 }
 
-XAM_EXPORT(0x3A, NetDll_XNetServerToInAddr) { return kNetDown; }
+XAM_EXPORT(0x3A, NetDll_XNetServerToInAddr) {
+    Init();
+    if (a[3]) std::memcpy(HostPtr(a[3]), &g_local, 4);
+    return 0;
+}
+
+XAM_EXPORT(0x3B, NetDll_XNetTsAddrToInAddr) {
+    Init();
+    if (a[4]) std::memcpy(HostPtr(a[4]), &g_local, 4);
+    return 0;
+}
 
 // (caller, IN_ADDR, XNADDR out, key id out)
 XAM_EXPORT(0x3C, NetDll_XNetInAddrToXnAddr) {
@@ -936,10 +967,42 @@ XAM_EXPORT(0x44, NetDll_XNetDnsRelease) {
 }
 
 XAM_EXPORT(0x45, NetDll_XNetQosListen) { return 0; }
-XAM_EXPORT(0x46, NetDll_XNetQosLookup) { return kNetDown; }
+// (caller, cxna, apxna, apxnkid, apxnkey, cina, aina, adwServiceId, cProbes, dwBitsPerSec, dwFlags, hEvent, ppxnqos)
+XAM_EXPORT(0x46, NetDll_XNetQosLookup) {
+    constexpr uint32_t kXnqosInfoSize = 28;
+    constexpr uint8_t kQosAvailable = 0x03;  // XNET_XNQOSINFO_COMPLETE | XNET_XNQOSINFO_TARGET_CONTACTED
+    uint32_t count = std::max(a[1], a[5]);
+    uint32_t h_event = a[11];
+    uint32_t ppqos = a[12];
+    if (ppqos) {
+        uint32_t alloc_size = 8u + count * kXnqosInfoSize;
+        uint32_t qos = mem::AllocSystem(alloc_size);
+        if (qos) {
+            std::memset(HostPtr(qos), 0, alloc_size);
+            W32(qos + 0, count);
+            W32(qos + 4, 0);
+            for (uint32_t i = 0; i < count; i++) {
+                uint32_t info = qos + 8u + i * kXnqosInfoSize;
+                W8(info + 0, kQosAvailable);
+                W16(info + 2, 1);           // cProbesXmit
+                W16(info + 4, 1);           // cProbesRecv
+                W16(info + 12, 1);          // wRttMinInMsecs
+                W16(info + 14, 1);          // wRttMedInMsecs
+                W32(info + 16, 10000000u);  // dwUpBitsPerSec
+                W32(info + 20, 10000000u);  // dwDnBitsPerSec
+            }
+            W32(ppqos, qos);
+        }
+    }
+    Signal(h_event);
+    return 0;
+}
 // (caller, flags, event, qos out): the Live service probe, no service here
 XAM_EXPORT(0x47, NetDll_XNetQosServiceLookup) { return kNetDown; }
-XAM_EXPORT(0x48, NetDll_XNetQosRelease) { return 0; }
+XAM_EXPORT(0x48, NetDll_XNetQosRelease) {
+    if (a[1]) mem::FreeSystem(a[1]);
+    return 0;
+}
 
 // (caller, XNADDR out)
 XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {

@@ -41,6 +41,7 @@ struct ShaderInfo {
     bool fetch_anywhere = false;  // vertex: a fetch reads at an index the shader computed, not its own
     uint32_t unknown = 0;    // instructions not understood, translated as zero
     uint64_t constants[2] = {};  // a bit per two float constants read, all when read relative
+    uint64_t fetch_blocks = 0;  // a bit per 32-byte block covering each texture fetch constant in textures
 };
 
 struct ShaderOptions {
@@ -50,6 +51,7 @@ struct ShaderOptions {
     bool alpha_test = false;
     uint8_t tex_flags[32] = {};  // per ShaderInfo::textures entry, an extension's (Extension::Sampled)
     bool flat[32] = {};  // per ShaderInfo::textures entry: a 3D or stacked fetch whose texture is 2D, sampled as 2D
+    bool stacked[32] = {};  // per ShaderInfo::textures entry: a 3D/stacked fetch whose texture is a 2D array
     bool motion = false;  // also the previous position and a motion vector into colour target kMotionTarget
     bool sampler_heap = false;  // samplers picked from the whole heap by DrawConstants' slots
 };
@@ -62,6 +64,8 @@ struct ShaderHooks {
     virtual ~ShaderHooks() = default;
     // the Draw cbuffer's line for DrawConstants::ext
     virtual std::string Constants() const { return "    float4 g_ext;\n"; }
+    // pixel shader static declarations before Run()
+    virtual std::string Globals() const { return {}; }
     // after a fetch from texture i with the flags Sampled gave it: the result in ft
     virtual std::string Fetched(uint32_t /*i*/, uint8_t /*flags*/) const { return {}; }
     // the vertex position in pos before the host maps it

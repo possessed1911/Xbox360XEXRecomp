@@ -90,14 +90,22 @@ public:
     virtual void EndDraw() {}
     // targets bound for a draw; true binds them again
     virtual bool Bound(Context&, const State&, Target* /*rt*/, Target* /*ds*/) { return false; }
+    // true when draw-time hooks (BeginDraw/EndDraw/Sampled/Constants/Bound) are safe to run on DrawBatch worker lanes
+    virtual bool SupportsDrawBatch() const { return false; }
+    // false when Sample never picks a copy by pass: lets the renderer cache descriptor tables across draws
+    virtual bool RemapsSamples() const { return true; }
     // each fetch of slot of stage at address: key picks which copy of a resolve there it reads, by the key of the
     // target it was resolved from
     virtual void Sample(uint32_t /*address*/, ShaderStage, uint32_t /*slot*/, uint64_t& /*key*/) {}
+    // false when the current draw leaves Sampled flags at 0 (checked after BeginDraw)
+    virtual bool NeedsSampled() const { return true; }
     // a texture or resolve bound: flags go to ShaderHooks::Fetched; decoded holds what Decoded set
     virtual void Sampled(const xenos::TextureFetch&, bool /*resolve*/, uint8_t /*decoded*/, uint8_t& /*flags*/) {}
     // a texture level decoded for upload
     virtual void Decoded(const xenos::TextureFetch&, uint32_t /*face*/, uint32_t /*level*/,
                          const std::vector<uint8_t>& /*px*/, uint32_t /*pitch*/, uint8_t& /*flags*/) {}
+    // false when the current draw leaves Constants untouched (vsc unchanged, ext all 0; checked after BeginDraw)
+    virtual bool NeedsConstants() const { return true; }
     // a draw's constants: the vertex registers as uploaded (host order, current where the draw's shaders read them),
     // DrawConstants::ext; src_blend 1 without blending
     virtual void Constants(float (*/*vsc*/)[4], float* /*ext*/, const Target* /*rt*/, uint32_t /*src_blend*/) {}
@@ -114,5 +122,7 @@ inline void SetExtension(std::unique_ptr<Extension> e) {
     g_extension = std::move(e);
     g_shader_hooks = g_extension ? g_extension->Shaders() : nullptr;
 }
+
+const ShaderInfo* GetShaderInfo(const Shader* s);
 
 }  // namespace gpu

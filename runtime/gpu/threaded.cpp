@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -19,6 +21,7 @@
 
 #include <immintrin.h>
 
+#include "core/diag.h"
 #include "gpu/backend.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
@@ -26,6 +29,8 @@
 namespace gpu {
 
 namespace {
+
+bool PerfActive() { return diag::Perf() || g_perf_overlay.load(std::memory_order_relaxed); }
 
 // State's banks
 constexpr size_t kConstBytes = 512 * 16;
@@ -58,10 +63,31 @@ struct Change {
 
 // draws, clears and signals go to the render thread this many at a time; every other command at once
 constexpr size_t kWakeBatch = 32;
-constexpr size_t kRunBatch = 32;  // commands the render thread takes per lock
+constexpr size_t kRunBatch = 32;      // commands the render thread takes per lock
+constexpr size_t kMinDrawBatch = 96;  // smallest consecutive Op::Draw run handed to inner_->DrawBatchRun
+constexpr size_t kMaxDrawBatch = 1024;
 constexpr uint32_t kSpins = 4096;  // pauses before a fence wait yields, about what a batch takes
 
 enum class Op { Draw, Clear, Resolve, Copy, Present, BeginQuery, EndQuery, Poll, Signal, Job };
+
+struct RawBytes {
+    uint8_t* ptr = nullptr;
+    size_t cap = 0;
+    RawBytes() = default;
+    ~RawBytes() { std::free(ptr); }
+    RawBytes(const RawBytes&) = delete;
+    RawBytes& operator=(const RawBytes&) = delete;
+    uint8_t* data() const { return ptr; }
+    void resize(size_t n) {
+        if (n > cap) {
+            size_t next = std::max(n, cap * 2);
+            auto* p = static_cast<uint8_t*>(std::realloc(ptr, next));
+            if (!p) std::abort();
+            ptr = p;
+            cap = next;
+        }
+    }
+};
 
 struct Command {
     Op op = Op::Draw;
@@ -71,7 +97,7 @@ struct Command {
     std::vector<Change> changes;  // the banks' blocks that differ from the command before
     DrawArgs draw;
     std::vector<StreamFetch> streams;
-    std::vector<uint8_t> data;  // indices, then each stream's vertices
+    RawBytes data;  // indices, then each stream's vertices
     ResolveArgs resolve;
     CopyArgs copy;
     uint32_t flags = 0;
@@ -173,14 +199,6 @@ private:
     alignas(64) uint8_t bytes_[kBankTotal] = {};
     const State* last_ = nullptr;  // the State recorded last
 };
-
-// the fetch bank's blocks holding the texture fetch constants a shader samples
-void AddFetchBlocks(const ShaderInfo& info, uint64_t& blocks) {
-    for (const TextureBinding& t : info.textures) {
-        uint32_t first = t.fetch * kFetchConstBytes;
-        for (uint32_t b = first / kBlock; b <= (first + kFetchConstBytes - 1) / kBlock; b++) blocks |= 1ull << b;
-    }
-}
 
 // a 32 bit index in host order; the swaps of xenos::SwapEndian, inline
 uint32_t SwapIndex32(uint32_t v, xenos::Endian e) {
@@ -340,13 +358,11 @@ public:
         std::unique_ptr<Command> c = New(Op::Draw);
         const ShaderInfo& vs = inner_->Info(s.vs);
         uint64_t consts[4] = {vs.constants[0], vs.constants[1]};
-        uint64_t fetches[1] = {};
-        AddFetchBlocks(vs, fetches[0]);
+        uint64_t fetches[1] = {vs.fetch_blocks | (s.ps ? inner_->Info(s.ps).fetch_blocks : 0)};
         if (s.ps) {
             const ShaderInfo& ps = inner_->Info(s.ps);
             consts[2] = ps.constants[0];
             consts[3] = ps.constants[1];
-            AddFetchBlocks(ps, fetches[0]);
         }
         recorded_banks_.Record(s, *c, consts, fetches);
         CopyDraw(a, vs.fetches.size(), vs.fetch_anywhere, *c);
@@ -381,7 +397,15 @@ public:
         Push(std::move(c));
         std::unique_lock lock(queue_lock_);
         queued_presents_++;
-        presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+        if (PerfActive()) {
+            auto t0 = std::chrono::steady_clock::now();
+            presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+            auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+                          .count();
+            g_perf_title_wait_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
+        } else {
+            presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+        }
     }
     void BeginQuery(uint32_t query) override {
         {
@@ -456,12 +480,19 @@ public:
             reading = std::max(reading_, job);
         }
         // the running batch ends sooner than a sleep and its wake would
+        auto wait_start = PerfActive() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (uint32_t spins = 0; ran_.load(std::memory_order_acquire) < reading; spins++) {
             if (spins < kSpins) {
                 _mm_pause();
             } else {
                 std::this_thread::yield();
             }
+        }
+        if (wait_start != std::chrono::steady_clock::time_point{}) {
+            auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - wait_start)
+                          .count();
+            g_perf_title_wait_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
         }
         fences_.fetch_add(1, std::memory_order_release);
         PassFence(where, value);
@@ -506,27 +537,105 @@ private:
         ready_.notify_one();
     }
 
+    // Steps per-lane Banks snapshots at lane boundaries and runs inner_->DrawBatchRun without per-draw bank copies
+    bool RunDrawBatch(std::vector<std::unique_ptr<Command>>& batch, size_t first, size_t end) {
+        size_t count = end - first;
+        size_t lanes = inner_->DrawBatchLanes(count);
+        if (lanes < 2) return false;
+        lanes = std::min<size_t>(lanes, 16);
+        cur_draw_run_ += uint32_t(count);
+        max_draw_run_ = std::max(max_draw_run_, cur_draw_run_);
+        uint64_t fences = fences_.load(std::memory_order_acquire);
+        const bool perf = PerfActive();
+        lane_states_.resize(lanes);
+        size_t lane_start[16];
+        for (size_t l = 0; l < lanes; l++) lane_start[l] = l * count / lanes;
+        size_t next_lane = 0;
+
+        auto prepare_state = [&](size_t k) -> const State* {
+            auto t0 = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            if (next_lane < lanes && k == lane_start[next_lane]) {
+                lane_states_[next_lane].banks = ran_banks_;
+                lane_states_[next_lane].state = state_;
+                next_lane++;
+            }
+            Command& c = *batch[first + k];
+            c.draw.fences = fences;
+            if (c.banks) ran_banks_.Apply(c, state_);
+            if (perf) {
+                auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+                g_perf_apply_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
+            }
+            return &state_;
+        };
+        auto record_lane = [&](size_t l, size_t sub_first, size_t sub_end) {
+            LaneState& ls = lane_states_[l];
+            for (size_t i = sub_first; i < sub_end; i++) {
+                Command& c = *batch[first + i];
+                if (c.banks) ls.banks.Apply(c, ls.state);
+                inner_->Draw(ls.state, c.draw);
+            }
+        };
+        inner_->DrawBatchRun(count, lanes, prepare_state, record_lane);
+        return true;
+    }
+
     void Execute(Command& c) {
-        if (c.banks) ran_banks_.Apply(c, state_);
+        if (c.banks) {
+            if (PerfActive()) {
+                auto t0 = std::chrono::steady_clock::now();
+                ran_banks_.Apply(c, state_);
+                auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+                g_perf_apply_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
+            } else {
+                ran_banks_.Apply(c, state_);
+            }
+        }
         switch (c.op) {
             case Op::Draw:
+                cur_draw_run_++;
+                max_draw_run_ = std::max(max_draw_run_, cur_draw_run_);
                 c.draw.fences = fences_.load(std::memory_order_acquire);
                 inner_->Draw(state_, c.draw);
                 break;
             case Op::Clear:
+                cur_draw_run_ = 0;
                 inner_->Clear(state_, c.flags, c.color, c.z, c.stencil, c.has_rect ? &c.rect : nullptr);
                 break;
-            case Op::Resolve: inner_->Resolve(state_, c.resolve); break;
-            case Op::Copy: inner_->Copy(c.copy); break;
-            case Op::Present: inner_->Present(c.front); break;
-            case Op::BeginQuery: inner_->BeginQuery(c.query); break;
-            case Op::EndQuery: inner_->EndQuery(c.query); break;
+            case Op::Resolve:
+                cur_draw_run_ = 0;
+                inner_->Resolve(state_, c.resolve);
+                break;
+            case Op::Copy:
+                cur_draw_run_ = 0;
+                inner_->Copy(c.copy);
+                break;
+            case Op::Present:
+                if (PerfActive()) g_perf_max_draw_run_sum.fetch_add(max_draw_run_, std::memory_order_relaxed);
+                cur_draw_run_ = 0;
+                max_draw_run_ = 0;
+                inner_->Present(c.front);
+                break;
+            case Op::BeginQuery:
+                cur_draw_run_ = 0;
+                inner_->BeginQuery(c.query);
+                break;
+            case Op::EndQuery:
+                cur_draw_run_ = 0;
+                inner_->EndQuery(c.query);
+                break;
             case Op::Poll: Answer(c); break;
             case Op::Signal:
+                cur_draw_run_ = 0;
                 fences_.fetch_add(1, std::memory_order_release);
                 PassFence(c.where, c.value);
                 break;
             case Op::Job:
+                cur_draw_run_ = 0;
                 c.job(*inner_, fences_.load(std::memory_order_acquire));
                 c.job = nullptr;  // what it holds is the title's again
                 break;
@@ -553,25 +662,57 @@ private:
             {
                 std::unique_lock lock(queue_lock_);
                 Retire(batch);
-                ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                if (PerfActive()) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                    auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+                    g_perf_render_idle_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
+                } else {
+                    ready_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+                }
                 if (queue_.empty()) return;
                 Take(batch);
             }
-            for (std::unique_ptr<Command>& c : batch) {
-                Execute(*c);
-                ran_.store(c->seq, std::memory_order_release);
+            for (size_t i = 0; i < batch.size();) {
+                if (batch[i]->op == Op::Draw) {
+                    size_t end = i + 1;
+                    while (end < batch.size() && batch[end]->op == Op::Draw) end++;
+                    if (end - i >= kMinDrawBatch && RunDrawBatch(batch, i, end)) {
+                        ran_.store(batch[end - 1]->seq, std::memory_order_release);
+                        i = end;
+                        continue;
+                    }
+                    for (size_t k = i; k < end; k++) {
+                        Execute(*batch[k]);
+                        ran_.store(batch[k]->seq, std::memory_order_release);
+                    }
+                    i = end;
+                    continue;
+                }
+                Execute(*batch[i]);
+                ran_.store(batch[i]->seq, std::memory_order_release);
+                i++;
             }
         }
     }
 
-    // under queue_lock_; a present ends the batch, the title waits on it
+    // under queue_lock_; a present ends the batch, the title waits on it; extends a trailing Draw run for DrawBatch
     void Take(std::vector<std::unique_ptr<Command>>& batch) {
         reading_ = 0;
         while (batch.size() < kRunBatch && !queue_.empty()) {
             std::unique_ptr<Command>& c = batch.emplace_back(std::move(queue_.front()));
             queue_.pop_front();
             if ((c->op == Op::Draw && c->draw.fenced) || c->op == Op::Job) reading_ = c->seq;
-            if (c->op == Op::Present) break;
+            if (c->op == Op::Present) return;
+        }
+        if (!batch.empty() && batch.back()->op == Op::Draw) {
+            while (batch.size() < kMaxDrawBatch && !queue_.empty() && queue_.front()->op == Op::Draw) {
+                std::unique_ptr<Command>& c = batch.emplace_back(std::move(queue_.front()));
+                queue_.pop_front();
+                if (c->draw.fenced) reading_ = c->seq;
+            }
         }
     }
 
@@ -587,10 +728,16 @@ private:
         batch.clear();
     }
 
+    struct LaneState {
+        Banks banks;
+        State state;
+    };
+
     std::unique_ptr<Backend> inner_;
     Banks recorded_banks_;  // as the title last recorded them
     Banks ran_banks_;       // as the render thread last ran them, for state_
     State state_;           // the command running
+    std::vector<LaneState> lane_states_;
     std::thread thread_;
     std::mutex queue_lock_;  // the rest below
     std::condition_variable ready_;
@@ -612,6 +759,8 @@ private:
     uint32_t* signal_where_ = nullptr;  // the last Signal's
     uint32_t signal_value_ = 0;
     uint64_t reading_ = 0;  // the last command of the running batch that reads the title's buffers
+    uint32_t cur_draw_run_ = 0;
+    uint32_t max_draw_run_ = 0;
     bool stop_ = false;
 };
 

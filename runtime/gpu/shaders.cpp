@@ -255,6 +255,7 @@ struct Fetch {
     uint32_t MinFilter() const { return Bits(w1, 14, 2); }
     uint32_t MipFilter() const { return Bits(w1, 16, 2); }
     uint32_t Aniso() const { return Bits(w1, 18, 3); }
+    bool ComputedLod() const { return Bits(w1, 28, 1); }
     bool RegisterLod() const { return Bits(w1, 29, 1); }
     bool RegisterGradients() const { return Bits(w2, 0, 1); }
     float LodBias() const { return SignedBits(w2, 2, 7) / 16.0f; }
@@ -747,22 +748,32 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         uint32_t t = Binding(f);
         uint32_t dim = f.Dimension();
         bool cube = dim == kDimCube;
-        bool volume = dim == kDim3D && !opt_.flat[t & 31];
-        const char* uvt = volume ? "float3" : "float2";
-        if (volume) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
+        bool stacked = dim == kDim3D && opt_.stacked[t & 31];
+        bool volume = dim == kDim3D && !opt_.flat[t & 31] && !stacked;
+        const char* uvt = (volume || stacked) ? "float3" : "float2";
+        if (volume || stacked) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
         else Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
         if (cube) Line("float2 uv = tc.xy;");
         else if (dim == kDim1D) Line("float2 uv = float2(tc.x, 0.5);");
-        else Line(F("%s uv = tc.%s;", uvt, volume ? "xyz" : "xy"));
-        if (f.Unnormalized() && !cube) Line("uv /= size;");
+        else Line(F("%s uv = tc.%s;", uvt, (volume || stacked) ? "xyz" : "xy"));
+        if (stacked) {
+            if (f.Unnormalized()) Line("uv.xy /= size.xy;");
+            else Line("uv.z *= size.z;");
+        } else if (f.Unnormalized() && !cube) {
+            Line("uv /= size;");
+        }
         int32_t ox = f.Offset(0);
         int32_t oy = f.Offset(1);
         int32_t oz = f.Offset(2);
         if (!cube && (ox || oy || oz)) {
-            Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
-                        : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+            if (stacked) {
+                Line(F("uv += float3(float2(%d, %d) * 0.5 / size.xy, %d * 0.5);", ox, oy, oz));
+            } else {
+                Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
+                            : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+            }
         }
-        std::string at = cube ? "CubeDir(tc)" : "uv";
+        std::string at = cube ? "CubeDir(tc)" : (stacked ? "float3(uv.xy, floor(uv.z))" : "uv");
         std::string smp = F("s%u", t);
         if (opt_.sampler_heap) {
             smp = F("g_samplers[g_%s_samplers[%u].%c]", Pixel() ? "ps" : "vs", (t & 31) / 4, "xyzw"[t % 4]);
@@ -770,16 +781,18 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         std::string fetch;
         if (op == kGetWeights) {
             fetch = cube ? "float4(frac((tc.xy - 1) * size - 0.5), 0, 0)"
-                         : (volume ? "float4(frac(uv * size - 0.5), 0)" : "float4(frac(uv * size - 0.5), 0, 0)");
+                         : (stacked ? "float4(frac(uv.xy * size.xy - 0.5), frac(uv.z - 0.5), 0)"
+                                    : (volume ? "float4(frac(uv * size - 0.5), 0)" : "float4(frac(uv * size - 0.5), 0, 0)"));
         } else if (op == kGetCompTexLod) {
-            fetch = Pixel() ? F("float4(t%u.CalculateLevelOfDetail(%s, %s), 0, 0, 0)", t, smp.c_str(), at.c_str())
+            fetch = Pixel() ? F("float4(t%u.CalculateLevelOfDetail(%s, %s), 0, 0, 0)", t, smp.c_str(),
+                                stacked ? "uv.xy" : at.c_str())
                             : "(float4)0";
         } else if (op == kGetGradients) {
             fetch = Pixel() ? "float4(ddx(tc.xy), ddy(tc.xy))" : "(float4)0";
         } else if (f.RegisterGradients()) {
             const char* g = cube || volume ? "xyz" : "xy";
             fetch = F("t%u.SampleGrad(%s, %s, grad_h.%s, grad_v.%s)", t, smp.c_str(), at.c_str(), g, g);
-        } else if (f.RegisterLod() || !Pixel()) {
+        } else if (f.RegisterLod() || !f.ComputedLod() || !Pixel()) {
             const char* lod = f.RegisterLod() ? "lod + " : "";
             fetch = F("t%u.SampleLevel(%s, %s, %s%g)", t, smp.c_str(), at.c_str(), lod, f.LodBias());
         } else if (f.LodBias() != 0) {
@@ -931,6 +944,7 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
 std::string Translator::Head() const {
     std::string s = kPrelude + Hooks().Constants() + kPreludeEnd;
     s += Pixel() ? kPixelPrelude : kVertexPrelude;
+    if (Pixel()) s += Hooks().Globals();
     s += R"(static bool pn;
 static bool pn_set;
 static int a0n;
@@ -966,8 +980,10 @@ void CommitAlu() {
     if (opt_.sampler_heap) s += F("SamplerState g_samplers[%u] : register(s0, space1);\n", kSamplerHeapSlots);
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
-        uint32_t dim = opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3;
-        s += F("%s<float4> t%u : register(t%u);\n", kTypes[dim], i, i);
+        const char* type = opt_.stacked[i & 31]
+                               ? "Texture2DArray"
+                               : kTypes[opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3];
+        s += F("%s<float4> t%u : register(t%u);\n", type, i, i);
         if (!opt_.sampler_heap) s += F("SamplerState s%u : register(s%u);\n", i, i);
     }
     return s;
@@ -1030,7 +1046,7 @@ POut main(PIn i) {
 )";
     // VPOS as whole pixels, VFACE in the sign of x as the console hands them over
     if (opt_.vpos_reg >= 0) {
-        s += "    float2 vpos = floor(i.pos.xy * g_vpos_scale);\n";
+        s += "    float2 vpos = max(i.pos.xy * g_vpos_scale - 0.5, 0.0);\n";
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n", opt_.vpos_reg & 63);
     }
     s += "    Run();\n";

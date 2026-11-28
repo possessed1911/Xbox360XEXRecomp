@@ -843,7 +843,10 @@ KERNEL_EXPORT(0xE4, NtQueryDirectoryFile) {
     uint32_t mask = a[7];
     auto f = FileFromHandle(a[0]);
     if (!f || !f->dir) return kInvalidHandle;
-    if (!f->listed || (a[8] & 0xFF)) ListDirectory(*f, mask ? ReadAnsiString(mask) : "*");
+    if (!f->listed || (a[8] & 0xFF)) {
+        std::string pat = mask ? ReadAnsiString(mask) : "";
+        ListDirectory(*f, pat.empty() ? "*" : pat);
+    }
     size_t count = f->entry ? f->disc_entries.size() : f->entries.size();
     if (f->next >= count) {
         IoStatus(c.iosb, kNoMoreFiles, 0);

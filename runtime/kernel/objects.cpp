@@ -237,13 +237,13 @@ int64_t ToDeadline(int64_t due) {
     return now + std::max<int64_t>(rel, 0) * 100;
 }
 
-static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
+static uint32_t WaitForLocked(std::unique_lock<std::mutex>& lock, const std::vector<ObjectRef>& objs, bool wait_all,
+                              int64_t timeout, bool alertable) {
     using namespace std::chrono;
     Thread* self = Current();
     uint32_t me = Me();
     bool infinite = timeout == INT64_MAX;
     int64_t deadline = infinite ? 0 : ToDeadline(timeout);
-    std::unique_lock<std::mutex> lock(g_dispatch);
     Queued queued{objs};
     for (;;) {
         if (wait_all) {
@@ -286,9 +286,48 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
     }
 }
 
+static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
+    std::unique_lock<std::mutex> lock(g_dispatch);
+    return WaitForLocked(lock, objs, wait_all, timeout, alertable);
+}
+
 uint32_t Wait(const std::vector<ObjectRef>& objs, bool wait_all, int64_t timeout, bool alertable) {
     SuspendPoint();
     uint32_t r = WaitFor(objs, wait_all, timeout, alertable);
+    SuspendPoint();
+    return r;
+}
+
+uint32_t SignalAndWait(ObjectRef sig, ObjectRef wait, int64_t timeout, bool alertable) {
+    SuspendPoint();
+    uint32_t r = kSuccess;
+    {
+        std::unique_lock<std::mutex> lock(g_dispatch);
+        switch (sig->type) {
+            case ObjType::Event:
+                SetSignal(*sig, 1);
+                Wake(*sig);
+                break;
+            case ObjType::Mutant: {
+                uint32_t me = Me();
+                if (sig->owner != me) return kMutantNotOwned;
+                if (--sig->recursion == 0) {
+                    sig->owner = 0;
+                    SetSignal(*sig, 1);
+                    Wake(*sig);
+                }
+                break;
+            }
+            case ObjType::Semaphore:
+                if (sig->limit && sig->signal + 1 > sig->limit) return kSemaphoreLimitExceeded;
+                SetSignal(*sig, sig->signal + 1);
+                Wake(*sig);
+                break;
+            default:
+                return kObjectTypeMismatch;
+        }
+        r = WaitForLocked(lock, {wait}, false, timeout, alertable);
+    }
     SuspendPoint();
     return r;
 }

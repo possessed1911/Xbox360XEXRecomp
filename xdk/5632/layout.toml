@@ -1,0 +1,128 @@
+# XDK 2.0.5632.0 (America's Army: True Soldiers, default.xex)
+[layout]
+
+# --- D3D9 Device & Command Ring ---
+# SetPixelShader 822C0308, SetVertexShader 822C05D0, SetVSConstF 822BFF80, SetVSConstI 822C0210
+Device_ConstantsDirty = 0x0
+Device_FetchConstants = 0x480
+Device_VsConstants = 0x780
+Device_BoolConstants = 0x2780
+Device_LoopConstants = 0x27A0
+
+# Register shadow banks (0x2000..0x2380), SetScissorRect 822BCC24, Draw 822CF870
+Device_Reg2000 = 0x2880
+Device_Reg2080 = 0x28C0
+Device_Reg2100 = 0x28CC
+Device_Reg2180 = 0x2920
+Device_Reg2200 = 0x2934
+Device_Reg2280 = 0x2964
+Device_Reg2300 = 0x29B8
+Device_Reg2380 = 0x2A50
+
+# Writeback, fence, GPU flags (MakeSpace 822C97C0, WaitForGpu 822CDC28)
+Device_Writeback = 0x2A90
+Device_Fence = 0x2A9C
+Device_GpuFlags = 0x2ABD
+Device_GpuFlagCpuFences = 2
+Device_KickFences = 1
+
+# Bound state pointers (Draw 822CF870, SetPixelShader 822C0308, SetVertexShader 822C05D0)
+Device_VertexDeclaration = 0x2E24
+Device_IndexBuffer = 0x308C
+Device_RenderTargets = 0x3090
+Device_DepthStencil = 0x30A0
+Device_StreamStrides = 0x30E8
+Device_PixelShader = 0x318C
+Device_VertexShader = 0x3190
+
+# Ring buffer & segment state (QueryBufferSpace 822CA308, MakeSpace 822C97C0)
+Device_RingWrite = 0x30
+Device_RingSegmentEnd = 0x34
+Device_RingLimit = 0x38
+Device_RingBase = 0x3A20
+Device_RingEnd = 0x3A24
+Device_RingSegment = 0x3A28
+Device_RingSegmentStart = 0x3A34
+
+# Vblank callback & swap counters (D3D_InterruptHandler 822C8730, D3DDevice_Swap 822D1DA0; swap count at 0x4098)
+Device_Vblank = 0x4088
+
+# Predicated tiling & dynamic vertex buffers (BeginTiling 822D8470, EndTiling 822D8910, SetViewport 822BD1AC, ClearF 822DD558, BeginVertices 822C7070)
+Device_TilingFlags = 0x2ABC
+Device_TilingOn = 0x20
+Device_TileCount = 0x31C4
+Device_TileRects = 0x31C8
+Device_TileRectsAligned = 0x32B8
+Device_TileRectsAlignedStride = 8
+Device_TilingTargets = 0x31AC
+Device_TilingExtent = 0x3374
+Device_VerticesEnd = 0x3474
+
+# --- D3D9 Objects & Shaders ---
+# D3DTexture_LockRect 822C69B0, D3DDevice_Swap 822D1DA0
+Texture_FetchConstant = 0x1C
+
+# SetPixelShader 822C0308, Draw 822CF964..822CF9F4, ConstructVertexShader 822C04D0, Draw 822CF890
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+PixelShader_Literals = 0x28
+PixelShader_LiteralBase = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
+VertexShader_Literals = 0x368
+VertexShader_LiteralBase = 0x20
+
+# VertexDeclaration, IndexBuffer, Query
+VertexDeclaration_Count = 0x18
+VertexDeclaration_Elements = 0x34
+IndexBuffer_Format = 0x0
+IndexBuffer_Address = 0x18
+IndexBuffer_Endian = 29
+Query_Type = 0x4
+
+# Shader containers (0x102A11xx; linker 822CF3A0..822CF43C, shader 82069958)
+Shader_Magic = 0x102A11
+Shader_Info = 0x18
+ShaderInfo_Code = 0x0
+ShaderInfo_CodeSize = 0x4
+ShaderInfo_ProgramControl = 0x8
+ShaderInfo_ContextMisc = 0xC
+ShaderInfo_Interpolators = 0x14
+PixelInfo_Inputs = 0x20
+VertexInfo_Skip = 0x18
+VertexInfo_ElementCount = 0x1C
+VertexInfo_Elements = 0x24
+
+# --- XAudio ---
+# SampleType: 0 = 32-bit float (8271A940), 1 = 16-bit PCM, 2 = 8-bit PCM (Bink 829EA968), 4 = XMA (827168C4)
+XAudio_SourceFloat = 0
+XAudio_SourcePcm8 = 2
+XAudio_SourceXma = 4
+
+# XAUDIOSOURCEVOICEINIT & XAUDIOPACKET offsets (8271A018, 82715094..827151A0, 82711398)
+XAudio_SourceDoneCallback = 0x50
+XAudio_SourceDoneContext = 0x58
+XAudio_PacketContext = 0x54
+
+# IXAudioVoice / IXAudioSourceVoice offsets & vtable slots (wrappers 82704E90..82705668)
+XAudio_VoiceSourcePart = 0x4C
+XAudioVoiceSlot_AddRef = 0x4
+XAudioVoiceSlot_Release = 0x8
+XAudioVoiceSlot_GetEffectState = 0x14
+XAudioVoiceSlot_SetEffectState = 0x18
+XAudioVoiceSlot_GetEffectParam = 0x1C
+XAudioVoiceSlot_SetEffectParam = 0x20
+XAudioVoiceSlot_SetVoiceOutput = 0x24
+XAudioVoiceSlot_SetVoiceOutputVolume = 0x28
+XAudioVoiceSlot_GetVoiceState = 0x30
+XAudioVoiceSlot_Stop = 0x3C
+XAudioVoiceSlot_GetFormat = 0x40
+XAudioVoiceSlot_SetVolume = 0x5C
+
+XAudioSourceSlot_SubmitPacket = 0x1C
+XAudioSourceSlot_SubmitBuffer = 0x24
+XAudioSourceSlot_Discontinuity = 0x38
+XAudioSourceSlot_GetPacketPosition = 0x3C
+XAudioSourceSlot_SetPacketPosition = 0x40
+XAudioSourceSlot_SetPacketLoopCount = 0x48
+XAudioSourceSlot_SetPitch = 0x60

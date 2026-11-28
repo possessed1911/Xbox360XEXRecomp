@@ -261,7 +261,7 @@ std::string CodeGen::Declarations() const {
     if (used_.ca) add("uint8_t", "xer_ca", "ctx.xer_ca");
     if (used_.ov) add("uint8_t", "xer_ov", "ctx.xer_ov");
     if (used_.so) add("uint8_t", "xer_so", "ctx.xer_so");
-    for (uint32_t at : jumps_) s += Fmt("\tvoid* jump_%08X[5];\n", at);
+    for (uint32_t at : jumps_) s += Fmt("\talignas(16) void* jump_%08X[32];\n", at);
     return s;
 }
 
@@ -317,9 +317,14 @@ void CodeGen::EmitCall(const Insn& i, uint32_t target) {
         // the guest longjmp restores the context from its buffer, then lands here through the host's
         jumps_.insert(i.addr);
         callees_.push_back(target);
-        Line(Fmt("\tPPC_SPILL; ppc_jump_mark(uint32_t(ctx.r[3]), jump_%08X); sub_%08X(ctx, base); "
-                 "__builtin_setjmp(jump_%08X); PPC_RELOAD;",
-                 i.addr, target, i.addr));
+        Line(Fmt("\tPPC_SPILL; ppc_jump_mark(uint32_t(ctx.r[3]), jump_%08X); sub_%08X(ctx, base);\n"
+                 "#if defined(_WIN32) && defined(__x86_64__)\n"
+                 "\tppc_jump_save(jump_%08X);\n"
+                 "#else\n"
+                 "\t__builtin_setjmp(jump_%08X);\n"
+                 "#endif\n"
+                 "\tPPC_RELOAD;",
+                 i.addr, target, i.addr, i.addr));
     } else if (f == an_.functions.end()) {
         unknown_calls_ = true;
         Line(Fmt("\tPPC_SPILL; ppc_icall(ctx, base, 0x%Xu); PPC_RELOAD;", target));

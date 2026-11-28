@@ -22,6 +22,7 @@ void DecodeSize(uint32_t dword2, TextureFetch& t) {
         case Dimension::D2:
             t.width = Bits(dword2, 0, 13) + 1;
             t.height = Bits(dword2, 13, 13) + 1;
+            t.depth = Bits(dword2, 26, 6) + 1;
             break;
         case Dimension::D3:
             t.width = Bits(dword2, 0, 11) + 1;
@@ -122,18 +123,21 @@ FormatInfo MakeInfo(TexFormat f) {
         case F::k_24_8: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24};
         case F::k_24_8_FLOAT: return {1, 4, DXGI_FORMAT_R32_FLOAT, kNone, 1, 4, Convert::kDepth24Float};
         case F::k_16:
-        case F::k_16_EXPAND:
         case F::k_16_INTERLACED:
             return Plain(2, DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_SNORM);
         case F::k_16_16:
-        case F::k_16_16_EXPAND:
             return Plain(4, DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16_SNORM);
         case F::k_16_16_16_16:
-        case F::k_16_16_16_16_EXPAND:
             return Plain(8, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM);
-        case F::k_16_FLOAT: return Plain(2, DXGI_FORMAT_R16_FLOAT);
-        case F::k_16_16_FLOAT: return Plain(4, DXGI_FORMAT_R16G16_FLOAT);
-        case F::k_16_16_16_16_FLOAT: return Plain(8, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        case F::k_16_EXPAND:
+        case F::k_16_FLOAT:
+            return Plain(2, DXGI_FORMAT_R16_FLOAT);
+        case F::k_16_16_EXPAND:
+        case F::k_16_16_FLOAT:
+            return Plain(4, DXGI_FORMAT_R16G16_FLOAT);
+        case F::k_16_16_16_16_EXPAND:
+        case F::k_16_16_16_16_FLOAT:
+            return Plain(8, DXGI_FORMAT_R16G16B16A16_FLOAT);
         case F::k_32: return Plain(4, DXGI_FORMAT_R32_UINT);
         case F::k_32_32: return Plain(8, DXGI_FORMAT_R32G32_UINT);
         case F::k_32_32_32_32: return Plain(16, DXGI_FORMAT_R32G32B32A32_UINT);
@@ -235,31 +239,107 @@ Level MakeLevel(const TextureFetch& t, const FormatInfo& fi, uint32_t w, uint32_
     return l;
 }
 
+bool GetPackedMipOffset(uint32_t width, uint32_t height, uint32_t depth, Dimension dimension, const FormatInfo& fi,
+                        uint32_t mip, uint32_t& x_blocks, uint32_t& y_blocks, uint32_t& z_blocks) {
+    if (dimension == Dimension::D1) {
+        x_blocks = y_blocks = z_blocks = 0;
+        return false;
+    }
+    uint32_t log2_w = Log2(NextPow2(width));
+    uint32_t log2_h = Log2(NextPow2(height));
+    uint32_t log2_size = std::min(log2_w, log2_h);
+    if (log2_size > 4 + mip) {
+        x_blocks = y_blocks = z_blocks = 0;
+        return false;
+    }
+    uint32_t packed_mip_base = log2_size > 4 ? log2_size - 4 : 0;
+    uint32_t packed_mip = mip - packed_mip_base;
+    if (packed_mip < 3) {
+        if (log2_w > log2_h) {
+            x_blocks = 0;
+            y_blocks = 16u >> packed_mip;
+        } else {
+            x_blocks = 16u >> packed_mip;
+            y_blocks = 0;
+        }
+        z_blocks = 0;
+    } else {
+        uint32_t offset;
+        if (log2_w > log2_h) {
+            offset = (1u << (log2_w - packed_mip_base)) >> (packed_mip - 2);
+            x_blocks = offset;
+            y_blocks = 0;
+        } else {
+            x_blocks = 0;
+            offset = (1u << (log2_h - packed_mip_base)) >> (packed_mip - 2);
+            y_blocks = offset;
+        }
+        if (dimension == Dimension::D3 && offset < 4) {
+            uint32_t log2_d = Log2(NextPow2(depth));
+            z_blocks = log2_d > 1 + packed_mip ? (log2_d - packed_mip) * 4 : 4;
+        } else {
+            z_blocks = 0;
+        }
+    }
+    x_blocks /= fi.block;
+    y_blocks /= fi.block;
+    return true;
+}
+
 }  // namespace
 
 std::vector<Level> Levels(const TextureFetch& t) {
     const FormatInfo& fi = Info(t.format);
     std::vector<Level> levels;
+    uint32_t depth3d = t.dimension == Dimension::D3 ? t.depth : 1;
     uint32_t pitch = t.pitch ? t.pitch : t.width;
     Level base = MakeLevel(t, fi, t.width, t.height, pitch, t.height, t.base);
-    // a level 0 this small sits in the packed tail, 16 texels down when wider than tall, else across
-    if (t.packed_mips && std::min(NextPow2(t.width), NextPow2(t.height)) <= kPackedTexels) {
-        uint32_t offset = kPackedTexels / fi.block;
-        if (NextPow2(t.width) > NextPow2(t.height)) base.y = offset;
-        else base.x = offset;
-        if (!t.tiled) base.rows_blocks += base.y;
+    bool can_pack = t.packed_mips && t.dimension != Dimension::D1;
+    if (can_pack && GetPackedMipOffset(t.width, t.height, depth3d, t.dimension, fi, 0, base.x, base.y, base.z)) {
+        if (!t.tiled) base.rows_blocks = std::max(base.rows_blocks, base.y + DivUp(base.height, fi.block));
     }
     levels.push_back(base);
-    if (!t.mip_base || !t.mip_max) return levels;
-    uint32_t faces = t.dimension == Dimension::Cube ? t.depth : 1;
+    uint32_t max_dim_mip = Log2(std::max({t.width, t.height, depth3d}));
+    uint32_t max_level = std::min(t.mip_max, max_dim_mip);
+    if (!t.mip_base || !max_level) return levels;
+    uint32_t faces = (t.dimension == Dimension::Cube || t.dimension == Dimension::D2) ? t.depth : 1;
     uint32_t w2 = NextPow2(t.width);
     uint32_t h2 = NextPow2(t.height);
     uint32_t address = t.mip_base;
-    for (uint32_t l = 1; l <= t.mip_max; l++) {
+    bool has_packed_tile = false;
+    Level packed_tile{};
+    for (uint32_t l = 1; l <= max_level; l++) {
+        uint32_t lw = std::max(1u, t.width >> l);
+        uint32_t lh = std::max(1u, t.height >> l);
+        uint32_t px = 0, py = 0, pz = 0;
+        if (can_pack && GetPackedMipOffset(t.width, t.height, depth3d, t.dimension, fi, l, px, py, pz)) {
+            if (!has_packed_tile) {
+                // When base itself is <= 16 texels (packed_level == 0), the mip tail tile at mip_base has
+                // level 0's power-of-2 tile dimensions (w2, h2), matching Xenos / ReXGlue texture_layout.cpp.
+                uint32_t tile_level = std::min(w2, h2) <= kPackedTexels ? 0u : l;
+                uint32_t sw = std::max(1u, w2 >> tile_level);
+                uint32_t sh = std::max(1u, h2 >> tile_level);
+                packed_tile = MakeLevel(t, fi, lw, lh, sw, sh, address);
+                if (!t.tiled) {
+                    packed_tile.pitch_blocks =
+                        Align(Align(DivUp(sw, fi.block), kTileBlocks) * fi.bytes, kLinearRowAlign) / fi.bytes;
+                    packed_tile.rows_blocks = Align(DivUp(sh, fi.block), kTileBlocks);
+                    packed_tile.face_stride = Align(packed_tile.pitch_blocks * packed_tile.rows_blocks * fi.bytes, kLevelAlign);
+                }
+                has_packed_tile = true;
+            }
+            Level level = packed_tile;
+            level.width = lw;
+            level.height = lh;
+            level.x = px;
+            level.y = py;
+            level.z = pz;
+            levels.push_back(level);
+            continue;
+        }
         uint32_t sw = std::max(1u, w2 >> l);
         uint32_t sh = std::max(1u, h2 >> l);
-        if (t.packed_mips && std::min(sw, sh) <= kPackedTexels) break;
-        Level level = MakeLevel(t, fi, std::max(1u, t.width >> l), std::max(1u, t.height >> l), sw, sh, address);
+        Level level = MakeLevel(t, fi, lw, lh, sw, sh, address);
         address += level.face_stride * faces;
         levels.push_back(level);
     }
@@ -394,7 +474,7 @@ void LoadLevel(const uint8_t* guest, const TextureFetch& t, const Level& l, uint
     uint32_t expand = fi.block / fi.host_block;  // host elements across one guest block
     row_pitch = bw * expand * fi.host_bytes;
     out.assign(size_t(row_pitch) * bh * expand, 0);
-    const uint8_t* src = guest + l.address + size_t(slice) * l.face_stride;
+    const uint8_t* src = guest + l.address + size_t(slice + l.z) * l.face_stride;
     if (fi.convert == Convert::None && expand == 1 && fi.host_bytes == fi.bytes) {
         CopyLevel(src, t, l, fi, bw, bh, out.data(), row_pitch);
         return;

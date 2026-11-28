@@ -3,6 +3,7 @@
 // the reverb live here, a frame of 256 samples at 48 kHz at a time, as the console mixes. Effects a title registers
 // are its own code and run as such.
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include "kernel/memory.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
+#include "xdk/xaudio.h"
 
 // a title with no XAudio named leaves the engine out
 #ifdef SUB_XAudioInitialize
@@ -52,6 +54,8 @@ constexpr uint8_t kReverbEffect = 3;  // the id of the library's reverb in its e
 // Process(this, buffer context, 0) at 0x18
 constexpr uint32_t kRegisteredCreate = 0x08;
 constexpr uint32_t kEffectRelease = 0x04;
+constexpr uint32_t kEffectGetParam = 0x0C;
+constexpr uint32_t kEffectSetParam = 0x10;
 constexpr uint32_t kEffectProcess = 0x18;
 // the library's effect buffer: effects get the address 8 bytes in, samples are planar floats, 256 per channel
 constexpr uint32_t kBufferContext = 0x08;
@@ -132,6 +136,7 @@ struct Reverb {
     std::unique_ptr<audio::Reverb> host;
     uint32_t index = 0;  // in the voice's effect chain
     bool enabled = true;
+    std::array<uint8_t, 0x30> raw{};  // last I3DL2 parameter block written by SetEffectParam
     std::vector<float> in;
     std::vector<float> out;
 };
@@ -160,7 +165,7 @@ struct Voice {
     std::vector<float> mix;  // a submix's input this frame
     uint32_t effect_channels = kMasterChannels;
     std::unique_ptr<Reverb> reverb;
-    std::shared_ptr<GuestEffect> effect;  // sources only
+    std::vector<std::shared_ptr<GuestEffect>> effects;
     // source
     std::deque<Packet> packets;
     double frame = 0;   // in the current packet, or in the XMA samples decoded
@@ -198,8 +203,11 @@ std::vector<Done> g_done;  // packets the mixer finished, their callbacks run ou
 uint32_t g_next_callback = 1;
 uint32_t g_engine_refs = 0;
 uint32_t g_next_effect = 0x80;
+uint32_t g_master_effect_chain = 0;
 std::unordered_map<uint8_t, uint32_t> g_effect_create;  // registered id to its Create
-std::mutex g_effect_lock;  // held while effect code runs, never together with g_lock
+std::recursive_mutex g_effect_lock;  // held while effect code runs, never together with g_lock
+thread_local uint32_t tl_spin_depth = 0;
+thread_local uint32_t tl_cs_depth = 0;
 std::once_flag g_started;
 
 // the voice itself, or its source methods' object
@@ -327,17 +335,28 @@ void ReadEffects(PPCContext& ctx, Voice& v, uint32_t chain) {
         if (id == kReverbEffect && !v.reverb) {
             v.reverb = MakeReverb(v.channels, v.effect_channels);
             if (v.reverb) v.reverb->index = i;
-        } else if (create && v.source && !v.effect) {
-            v.effect = MakeGuestEffect(ctx, create, init, v.channels);
-            if (v.effect) v.effect->index = i;
+        } else if (create) {
+            if (auto ge = MakeGuestEffect(ctx, create, init, v.channels)) {
+                ge->index = i;
+                v.effects.push_back(std::move(ge));
+            }
         } else {
             LOGR("xaudio: effect %u not run, the voice plays dry", id);
         }
     }
 }
 
+std::shared_ptr<GuestEffect> FindEffect(const Voice& v, uint32_t index) {
+    for (const auto& e : v.effects)
+        if (e && e->index == index) return e;
+    return nullptr;
+}
+
 // a frame through the effect, in place; with g_effect_lock held
 void RunEffect(PPCContext& ctx, GuestEffect& e, std::vector<float>& samples, uint32_t channels) {
+    if (!channels || channels > kMaxChannels) return;
+    W8(e.buffer + kBufferFormatChannels, uint8_t(channels));
+    W8(e.buffer + kBufferChannels, uint8_t(channels));
     uint32_t planar = e.buffer + kBufferHeader;
     for (uint32_t c = 0; c < channels; c++)
         for (uint32_t s = 0; s < kFrame; s++) PF(planar + (c * kFrame + s) * 4, samples[s * channels + c]);
@@ -355,6 +374,7 @@ void ReleaseEffect(PPCContext& ctx, GuestEffect& e) {
 
 // the library's reverb parameters: I3DL2, 12 words
 void SetReverb(Reverb& r, uint32_t p) {
+    for (uint32_t i = 0; i < r.raw.size(); i++) r.raw[i] = R8(p + i);
     auto i32 = [](uint32_t va) { return int32_t(R32(va)); };
     r.host->Set({i32(p), i32(p + 4), GF(p + 8), GF(p + 12), GF(p + 16), i32(p + 20), GF(p + 24), i32(p + 28),
                  GF(p + 32), GF(p + 36), GF(p + 40), GF(p + 44)});
@@ -510,11 +530,11 @@ uint32_t RunReverb(Voice& v, std::vector<float>& buf) {
     return out;
 }
 
-// a source voice's frame, rendered under g_lock and run through its effect outside it
+// a source voice's frame, rendered under g_lock and run through its effects outside it
 struct Rendered {
     uint32_t handle;
     uint32_t channels;
-    std::shared_ptr<GuestEffect> effect;
+    std::vector<std::shared_ptr<GuestEffect>> effects;
     std::vector<float> samples;
 };
 
@@ -530,33 +550,87 @@ void MixFrame(PPCContext& ctx, float* out) {
                 v->ending = false;
             }
             if (!v->source || !v->started || v->packets.empty()) continue;
-            Rendered r{v->handle, v->channels, v->effect, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)};
+            Rendered r{v->handle, v->channels, v->effects, std::vector<float>(size_t(kFrame) * v->channels, 0.0f)};
             RenderSource(*v, r.samples.data());
             sources.push_back(std::move(r));
         }
     }
     {
         std::lock_guard lock(g_effect_lock);
-        for (Rendered& r : sources)
-            if (r.effect && r.effect->enabled && r.effect->object) RunEffect(ctx, *r.effect, r.samples, r.channels);
+        for (Rendered& r : sources) {
+            for (auto& e : r.effects)
+                if (e && e->enabled && e->object) RunEffect(ctx, *e, r.samples, r.channels);
+        }
     }
-    std::lock_guard lock(g_lock);
     std::vector<float> master(size_t(kFrame) * kMasterChannels, 0.0f);
-    std::vector<float> buf;
-    for (Voice* v : g_order)
-        if (!v->source) std::fill(v->mix.begin(), v->mix.end(), 0.0f);
-    for (const Rendered& r : sources)
-        if (Voice* v = Find(r.handle)) Route(*v, r.samples.data(), r.channels, master);
-    for (Voice* v : g_order) {
-        if (v->source) continue;
-        buf = v->mix;
-        uint32_t channels = v->channels;
-        if (v->reverb && v->reverb->enabled) channels = RunReverb(*v, buf);
-        for (float& x : buf) x *= v->volume;
-        Route(*v, buf.data(), channels, master);
+    std::vector<uint32_t> submix_handles;
+    {
+        std::lock_guard lock(g_lock);
+        for (Voice* v : g_order) {
+            if (!v->source) {
+                std::fill(v->mix.begin(), v->mix.end(), 0.0f);
+                submix_handles.push_back(v->handle);
+            }
+        }
+        for (const Rendered& r : sources)
+            if (Voice* v = Find(r.handle)) Route(*v, r.samples.data(), r.channels, master);
     }
-    if (g_master)
-        for (float& x : master) x *= g_master->volume;
+    for (uint32_t h : submix_handles) {
+        std::vector<float> buf;
+        uint32_t channels = 0;
+        std::vector<std::shared_ptr<GuestEffect>> effects;
+        bool has_reverb = false;
+        uint32_t reverb_idx = ~0u;
+        {
+            std::lock_guard lock(g_lock);
+            Voice* v = Find(h);
+            if (!v || v->source) continue;
+            buf = v->mix;
+            channels = v->channels;
+            effects = v->effects;
+            if (v->reverb && v->reverb->enabled) {
+                has_reverb = true;
+                reverb_idx = v->reverb->index;
+            }
+        }
+        if (!effects.empty()) {
+            std::lock_guard lock(g_effect_lock);
+            for (auto& e : effects)
+                if (e && e->index < reverb_idx && e->enabled && e->object) RunEffect(ctx, *e, buf, channels);
+        }
+        if (has_reverb) {
+            std::lock_guard lock(g_lock);
+            Voice* v = Find(h);
+            if (v && v->reverb && v->reverb->enabled) channels = RunReverb(*v, buf);
+        }
+        if (has_reverb && !effects.empty()) {
+            std::lock_guard lock(g_effect_lock);
+            for (auto& e : effects)
+                if (e && e->index > reverb_idx && e->enabled && e->object) RunEffect(ctx, *e, buf, channels);
+        }
+        {
+            std::lock_guard lock(g_lock);
+            Voice* v = Find(h);
+            if (!v) continue;
+            for (float& x : buf) x *= v->volume;
+            Route(*v, buf.data(), channels, master);
+        }
+    }
+    std::vector<std::shared_ptr<GuestEffect>> master_effects;
+    float master_vol = 1.0f;
+    {
+        std::lock_guard lock(g_lock);
+        if (g_master) {
+            master_effects = g_master->effects;
+            master_vol = g_master->volume;
+        }
+    }
+    if (!master_effects.empty()) {
+        std::lock_guard lock(g_effect_lock);
+        for (auto& e : master_effects)
+            if (e && e->enabled && e->object) RunEffect(ctx, *e, master, kMasterChannels);
+    }
+    for (float& x : master) x *= master_vol;
     std::copy(master.begin(), master.end(), out);
 }
 
@@ -643,7 +717,9 @@ uint32_t MakeVtable(const std::vector<Slot>& slots) {
     return vt;
 }
 
+void GetEffectStateMethod(PPCContext& ctx, uint8_t*);
 void SetEffectStateMethod(PPCContext& ctx, uint8_t*);
+void GetEffectParamMethod(PPCContext& ctx, uint8_t*);
 void GetFormatMethod(PPCContext& ctx, uint8_t*);
 void SubmitBufferMethod(PPCContext& ctx, uint8_t*);
 
@@ -655,8 +731,22 @@ std::vector<Slot> VoiceSlots() {
 #ifdef SUB_XAudioVoice_Release
     s.push_back({XDK_XAudioVoiceSlot_Release, SYM(XAudioVoice_Release)});
 #endif
+    if constexpr (XDK_XAudioVoiceSlot_GetEffectState != xdk::kUnknown) {
+#ifdef SUB_XAudioVoice_GetEffectState
+        s.push_back({XDK_XAudioVoiceSlot_GetEffectState, SYM(XAudioVoice_GetEffectState)});
+#else
+        s.push_back({XDK_XAudioVoiceSlot_GetEffectState, dispatch::HostThunk(GetEffectStateMethod)});
+#endif
+    }
     // titles that inline it leave no wrapper to point at
     s.push_back({XDK_XAudioVoiceSlot_SetEffectState, dispatch::HostThunk(SetEffectStateMethod)});
+    if constexpr (XDK_XAudioVoiceSlot_GetEffectParam != xdk::kUnknown) {
+#ifdef SUB_XAudioVoice_GetEffectParam
+        s.push_back({XDK_XAudioVoiceSlot_GetEffectParam, SYM(XAudioVoice_GetEffectParam)});
+#else
+        s.push_back({XDK_XAudioVoiceSlot_GetEffectParam, dispatch::HostThunk(GetEffectParamMethod)});
+#endif
+    }
     s.push_back({XDK_XAudioVoiceSlot_GetFormat, dispatch::HostThunk(GetFormatMethod)});
 #ifdef SUB_XAudioVoice_SetEffectParam
     s.push_back({XDK_XAudioVoiceSlot_SetEffectParam, SYM(XAudioVoice_SetEffectParam)});
@@ -744,18 +834,83 @@ uint64_t WithVoice(uint32_t handle, F f) {
     return v ? f(*v) : kInvalidArg;
 }
 
+// (voice, effect, state out): 1 enabled, 0 bypassed
+uint64_t GetEffectState(const kernel::Args& a) {
+    uint32_t index = a[1];
+    uint32_t out = a[2];
+    if (!out) return kInvalidArg;
+    return WithVoice(a[0], [&](Voice& v) {
+        uint8_t state = 0;
+        if (v.reverb && v.reverb->index == index) state = v.reverb->enabled ? 1 : 0;
+        if (auto e = FindEffect(v, index)) state = e->enabled ? 1 : 0;
+        W8(out, state);
+        return kOk;
+    });
+}
+
+void GetEffectStateMethod(PPCContext& ctx, uint8_t*) { ctx.r[3] = GetEffectState(kernel::Args{ctx}); }
+
 // (voice, effect, state): 0 bypasses it
 uint64_t SetEffectState(const kernel::Args& a) {
     uint32_t index = a[1];
     uint32_t state = a[2];
     return WithVoice(a[0], [&](Voice& v) {
         if (v.reverb && v.reverb->index == index) v.reverb->enabled = state != 0;
-        if (v.effect && v.effect->index == index) v.effect->enabled = state != 0;
+        if (auto e = FindEffect(v, index)) e->enabled = state != 0;
         return kOk;
     });
 }
 
 void SetEffectStateMethod(PPCContext& ctx, uint8_t*) { ctx.r[3] = SetEffectState(kernel::Args{ctx}); }
+
+// (voice, effect, param, type, value)
+uint64_t GetEffectParam(PPCContext& ctx, const kernel::Args& a) {
+    constexpr uint32_t kTypeFloat = 1;
+    constexpr uint32_t kTypeBool = 2;
+    constexpr uint32_t kTypeData = 3;
+    constexpr uint32_t kReverbBytes = 0x30;
+    uint32_t index = a[1];
+    uint32_t param = a[2];
+    uint32_t type = a[3];
+    uint32_t value = a[4];
+    std::shared_ptr<GuestEffect> effect;
+    bool has_reverb = false;
+    std::array<uint8_t, 0x30> reverb_raw{};
+    {
+        std::lock_guard lock(g_lock);
+        Voice* v = Find(a[0]);
+        if (!v) return kInvalidArg;
+        if (auto e = FindEffect(*v, index); e && e->object) effect = std::move(e);
+        if (v->reverb && v->reverb->index == index) {
+            has_reverb = true;
+            reverb_raw = v->reverb->raw;
+        }
+    }
+    if (effect) {
+        std::lock_guard lock(g_effect_lock);
+        if (effect->object) {
+            uint32_t fn = R32(R32(effect->object) + kEffectGetParam);
+            if (fn) return CallGuest(ctx, fn, {effect->object, param, type, value});
+        }
+    }
+    if (!value) return kInvalidArg;
+    if (type == kTypeData) {
+        uint32_t ptr = R32(value);
+        uint32_t bytes = R32(value + 4);
+        if (!ptr) return kInvalidArg;
+        if (has_reverb && bytes == kReverbBytes) {
+            for (uint32_t i = 0; i < kReverbBytes; i++) W8(ptr + i, reverb_raw[i]);
+        } else {
+            uint32_t n = std::min<uint32_t>(bytes, 0x1000);
+            for (uint32_t i = 0; i < n; i++) W8(ptr + i, 0);
+        }
+        return kOk;
+    }
+    if (type == kTypeFloat || type == kTypeBool) W32(value, 0);
+    return kOk;
+}
+
+void GetEffectParamMethod(PPCContext& ctx, uint8_t*) { ctx.r[3] = GetEffectParam(ctx, kernel::Args{ctx}); }
 
 // (voice, 8 bytes out): {u8 type, u8 channels, u16 0, u32 rate}
 void GetFormatMethod(PPCContext& ctx, uint8_t*) {
@@ -805,10 +960,49 @@ uint64_t Start(uint32_t handle, uint32_t flags) {
 
 // Engine
 
-// (init, flags): the library's effect table is the title's to keep, the host mixer knows its reverb
+// (init, flags): reads pEffectTable (custom effects > Reverb) and pMasteringVoiceInit; the host mixer owns reverb
 HLE_FUNC(XAudioInitialize) {
-    std::lock_guard lock(g_lock);
-    g_engine_refs++;
+    uint32_t init = a[0];
+    uint32_t master_chain = 0;
+    bool make_master = false;
+    {
+        std::lock_guard lock(g_lock);
+        if (init) {
+            uint32_t table = R32(init + 0x04);
+            if (table) {
+                uint32_t n = R8(table);
+                uint32_t e = R32(table + 0x04);
+                for (uint32_t i = 0; i < n && e; i++) {
+                    uint32_t entry = e + i * 12;
+                    uint8_t id = R8(entry);
+                    uint32_t create = R32(entry + kRegisteredCreate);
+                    if (id > kReverbEffect && create) g_effect_create[id] = create;
+                }
+            }
+            uint32_t master_init = R32(init + 0x08);
+            if (master_init) g_master_effect_chain = R32(master_init);
+        }
+        g_engine_refs++;
+        master_chain = g_master_effect_chain;
+        make_master = !g_master && master_chain != 0;
+    }
+    if (make_master) {
+        auto v = std::make_unique<Voice>();
+        v->channels = kMasterChannels;
+        ReadEffects(ctx, *v, master_chain);
+        std::lock_guard lock(g_lock);
+        if (!g_master) {
+            uint32_t h = NewHandle();
+            if (h) {
+                v->handle = h;
+                g_master = v.get();
+                g_voices[h] = std::move(v);
+            }
+        } else {
+            for (auto& e : v->effects)
+                if (e && e->object) ReleaseEffect(ctx, *e);
+        }
+    }
     std::call_once(g_started, StartMixer);
     return kOk;
 }
@@ -824,15 +1018,38 @@ HLE_FUNC(XAudioShutDown) {
 #ifdef SUB_XAudioGetMasteringVoice
 // (voice out): a guest object for its methods, what reaches it is the master mix
 HLE_FUNC(XAudioGetMasteringVoice) {
+    uint32_t master_chain = 0;
+    {
+        std::lock_guard lock(g_lock);
+        if (!g_engine_refs) return kFail;
+        if (g_master) {
+            W32(a[0], g_master->handle);
+            return kOk;
+        }
+        master_chain = g_master_effect_chain;
+    }
+    auto v = std::make_unique<Voice>();
+    v->channels = kMasterChannels;
+    if (master_chain) ReadEffects(ctx, *v, master_chain);
     std::lock_guard lock(g_lock);
-    if (!g_engine_refs) return kFail;
+    if (!g_engine_refs) {
+        for (auto& e : v->effects)
+            if (e && e->object) ReleaseEffect(ctx, *e);
+        return kFail;
+    }
     if (!g_master) {
-        auto v = std::make_unique<Voice>();
-        v->channels = kMasterChannels;
-        v->handle = NewHandle();
-        if (!v->handle) return kFail;
+        uint32_t h = NewHandle();
+        if (!h) {
+            for (auto& e : v->effects)
+                if (e && e->object) ReleaseEffect(ctx, *e);
+            return kFail;
+        }
+        v->handle = h;
         g_master = v.get();
-        g_voices[v->handle] = std::move(v);
+        g_voices[h] = std::move(v);
+    } else {
+        for (auto& e : v->effects)
+            if (e && e->object) ReleaseEffect(ctx, *e);
     }
     W32(a[0], g_master->handle);
     return kOk;
@@ -872,6 +1089,7 @@ HLE_FUNC(XAudioUnregisterRenderCallback) {
 #ifdef SUB_XAudioRegisterEffects
 // ({u8 count, entries of 12 bytes {u8 id out, size, create}}): ids from 0x80 as the library hands them out
 HLE_FUNC(XAudioRegisterEffects) {
+    if (!a[0]) return kInvalidArg;
     std::lock_guard lock(g_lock);
     uint32_t n = R8(a[0]);
     uint32_t e = R32(a[0] + 4);
@@ -971,36 +1189,63 @@ HLE_FUNC(XAudioVoice_AddRef) {
 #ifdef SUB_XAudioVoice_Release
 // the count left; the voice goes at 0
 HLE_FUNC(XAudioVoice_Release) {
-    std::shared_ptr<GuestEffect> effect;
+    std::vector<std::shared_ptr<GuestEffect>> effects;
     {
         std::lock_guard lock(g_lock);
         Voice* v = Find(a[0]);
         if (!v) return 0;
         if (--v->refs) return v->refs;
-        effect = v->effect;
+        effects = std::move(v->effects);
         Remove(a[0]);
     }
-    if (effect) ReleaseEffect(ctx, *effect);
+    for (auto& e : effects)
+        if (e && e->object) ReleaseEffect(ctx, *e);
     return 0;
 }
+#endif
+
+#ifdef SUB_XAudioVoice_GetEffectState
+HLE_FUNC(XAudioVoice_GetEffectState) { return GetEffectState(a); }
 #endif
 
 #ifdef SUB_XAudioVoice_SetEffectState
 HLE_FUNC(XAudioVoice_SetEffectState) { return SetEffectState(a); }
 #endif
 
+#ifdef SUB_XAudioVoice_GetEffectParam
+HLE_FUNC(XAudioVoice_GetEffectParam) { return GetEffectParam(ctx, a); }
+#endif
+
 #ifdef SUB_XAudioVoice_SetEffectParam
-// (voice, effect, param, type, value): the reverb's take type 3, {data, bytes}
+// (voice, effect, param, type, value): the reverb's take type 3, {data, bytes}; title effects forward via vtable
 HLE_FUNC(XAudioVoice_SetEffectParam) {
     constexpr uint32_t kTypeData = 3;
     constexpr uint32_t kReverbBytes = 0x30;
+    uint32_t index = a[1];
+    uint32_t param = a[2];
     uint32_t type = a[3];
     uint32_t value = a[4];
-    return WithVoice(a[0], [&](Voice& v) {
-        if (!v.reverb || type != kTypeData || !value || R32(value + 4) != kReverbBytes) return kOk;
-        SetReverb(*v.reverb, R32(value));
-        return kOk;
-    });
+    std::shared_ptr<GuestEffect> effect;
+    {
+        std::lock_guard lock(g_lock);
+        Voice* v = Find(a[0]);
+        if (!v) return kInvalidArg;
+        if (auto e = FindEffect(*v, index); e && e->object) {
+            effect = std::move(e);
+        } else if (v->reverb && v->reverb->index == index && type == kTypeData && value &&
+                   R32(value + 4) == kReverbBytes && R32(value)) {
+            SetReverb(*v->reverb, R32(value));
+            return kOk;
+        } else {
+            return kOk;
+        }
+    }
+    std::lock_guard lock(g_effect_lock);
+    if (effect->object) {
+        uint32_t fn = R32(R32(effect->object) + kEffectSetParam);
+        if (fn) return CallGuest(ctx, fn, {effect->object, param, type, value});
+    }
+    return kOk;
 }
 #endif
 
@@ -1199,6 +1444,77 @@ HLE_FUNC(XAudioSourceVoice_SetPitch) {
 }
 #endif
 
+#ifdef SUB_XAudioLock
+// (type): 0x10001..0x10003 spinlock lock/trylock/unlock, 0x20001..0x20003 critical section lock/trylock/unlock
+HLE_FUNC(XAudioLock) {
+    switch (a[0]) {
+    case 0x10001:
+        g_effect_lock.lock();
+        ++tl_spin_depth;
+        return kOk;
+    case 0x10002:
+        if (g_effect_lock.try_lock()) {
+            ++tl_spin_depth;
+            return kOk;
+        }
+        return kAborted;
+    case 0x10003:
+        if (tl_spin_depth > 0) {
+            --tl_spin_depth;
+            g_effect_lock.unlock();
+        }
+        return kOk;
+    case 0x20001:
+        g_effect_lock.lock();
+        ++tl_cs_depth;
+        return kOk;
+    case 0x20002:
+        if (g_effect_lock.try_lock()) {
+            ++tl_cs_depth;
+            return kOk;
+        }
+        return kAborted;
+    case 0x20003:
+        if (tl_cs_depth > 0) {
+            --tl_cs_depth;
+            g_effect_lock.unlock();
+        }
+        return kOk;
+    default:
+        return kInvalidArg;
+    }
+}
+#endif
+
+#ifdef SUB_XAudioFrameBuffer_GetInfo
+// (frameBuffer, out 12 bytes): reads format, rate, sample pointer from (frameBuffer - kBufferContext) + 0x14..0x1C
+HLE_FUNC(XAudioFrameBuffer_GetInfo) {
+    uint32_t fb = a[0];
+    uint32_t out = a[1];
+    if (!fb || !out) return kInvalidArg;
+    uint32_t buf = fb - kBufferContext;
+    W32(out + 0, R32(buf + 0x14));
+    W32(out + 4, R32(buf + 0x18));
+    W32(out + 8, R32(buf + 0x1C));
+    return kOk;
+}
+#endif
+
 }  // namespace xaudio
 
 #endif
+
+namespace xaudio {
+
+void RegisterEffect(uint8_t id, uint32_t create) {
+#ifdef SUB_XAudioInitialize
+    if (id == kReverbEffect || !create) return;
+    std::lock_guard lock(g_lock);
+    g_effect_create[id] = create;
+#else
+    (void)id;
+    (void)create;
+#endif
+}
+
+}  // namespace xaudio

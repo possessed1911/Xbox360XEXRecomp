@@ -111,6 +111,9 @@ void Load() {
     s.render_percent = t["render_percent"].value_or(s.render_percent);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
+    s.hdr = t["hdr"].value_or(s.hdr);
+    s.hdr_peak_nits = std::clamp(t["hdr_peak_nits"].value_or(s.hdr_peak_nits), 300u, 4000u);
+    s.hdr_paper_white = std::clamp(t["hdr_paper_white"].value_or(s.hdr_paper_white), 80u, 500u);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
     s.async_shaders = t["async_shaders"].value_or(s.async_shaders);
@@ -118,6 +121,9 @@ void Load() {
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
+    s.lan_ip = t["lan_ip"].value_or(s.lan_ip);
+    s.gamertag = t["gamertag"].value_or(s.gamertag);
+    s.live_signin = t["live_signin"].value_or(s.live_signin);
     s.microphone = t["microphone"].value_or(s.microphone);
     s.push_to_talk = t["push_to_talk"].value_or(s.push_to_talk);
     LoadPlayers(t, s);
@@ -142,6 +148,9 @@ toml::table Table() {
                   {"render_percent", int64_t(s.render_percent)},
                   {"fps_cap", int64_t(s.fps_cap)},
                   {"vsync", s.vsync},
+                  {"hdr", s.hdr},
+                  {"hdr_peak_nits", int64_t(s.hdr_peak_nits)},
+                  {"hdr_paper_white", int64_t(s.hdr_paper_white)},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
                   {"async_shaders", s.async_shaders},
@@ -149,6 +158,9 @@ toml::table Table() {
                   {"dump_textures", s.dump_textures},
                   {"texture_dump_format", int64_t(s.texture_dump_format)},
                   {"join_ip", s.join_ip},
+                  {"lan_ip", s.lan_ip},
+                  {"gamertag", s.gamertag},
+                  {"live_signin", s.live_signin},
                   {"microphone", s.microphone},
                   {"push_to_talk", s.push_to_talk},
                   {"audio_output", int64_t(s.audio_output)},
@@ -164,6 +176,23 @@ toml::table Table() {
 }
 
 }  // namespace
+
+namespace {
+std::atomic<bool> g_hdr_active{false};
+std::atomic<bool> g_hdr_capable{false};
+std::atomic<float> g_hdr_max_nits{0.0f};
+}  // namespace
+
+HdrInfo GetHdrInfo() {
+    return {g_hdr_active.load(std::memory_order_relaxed), g_hdr_capable.load(std::memory_order_relaxed),
+            g_hdr_max_nits.load(std::memory_order_relaxed)};
+}
+
+void SetHdrInfo(const HdrInfo& info) {
+    g_hdr_active.store(info.active, std::memory_order_relaxed);
+    g_hdr_capable.store(info.display_capable, std::memory_order_relaxed);
+    g_hdr_max_nits.store(info.display_max_nits, std::memory_order_relaxed);
+}
 
 void Save() {
     std::ofstream f(File());

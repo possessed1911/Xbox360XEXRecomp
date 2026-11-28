@@ -34,6 +34,9 @@ struct Settings {
     uint32_t render_percent = 100;   // of the output height
     uint32_t fps_cap = kFpsCapRefresh;  // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
+    bool hdr = true;                 // HDR10 output (R10G10B10A2 PQ BT.2020) when Windows HDR is active
+    uint32_t hdr_peak_nits = 1000;   // display peak brightness in nits (300-4000)
+    uint32_t hdr_paper_white = 200;  // SDR reference and UI brightness in nits (80-500)
     uint32_t aniso = 0;              // forced on every texture in place of the game's, 0 off
     uint32_t msaa = 0;               // samples of the title's multisampled targets, 0 off
     bool async_shaders = true;       // a draw whose shaders are still being built is skipped; settings file only
@@ -44,6 +47,9 @@ struct Settings {
     bool pause_on_focus_loss = true;   // the game and its sound stop while the window is in the background
     uint32_t language = 0;             // 0 the Windows display language when the game has it, else a Language
     std::string join_ip;                   // system link: a host past the LAN the session search also asks
+    std::string lan_ip;                    // optional local IPv4 override for LAN / XLink Kai adapter selection
+    std::string gamertag = "Player";       // profile gamertag (max 15 chars)
+    bool live_signin = false;              // report Xbox LIVE signed-in state (2) instead of local-only (1)
     std::string microphone;                // the headset's recording device by name, empty the system default
     bool push_to_talk = false;             // the headset records only while GameInfo::talk_key is held
     Port players[kPorts] = {{true, 0}, {false, 1}, {false, 2}, {false, 3}};  // guest ports 0 to 3
@@ -55,6 +61,13 @@ void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
+struct HdrInfo {
+    bool active = false;            // swapchain is currently HDR10 (R10G10B10A2 PQ BT.2020)
+    bool display_capable = false;   // current monitor has Windows HDR enabled
+    float display_max_nits = 0.0f;  // IDXGIOutput6 MaxLuminance (0 if unavailable)
+};
+HdrInfo GetHdrInfo();
+void SetHdrInfo(const HdrInfo& info);
 struct Mode {
     uint32_t width, height;
 };

@@ -13,6 +13,7 @@
 #include <bit>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "core/diag.h"
 #include "gpu/backend.h"
 #include "kernel/memory.h"
 #include "xdk/hle.h"
@@ -123,6 +125,9 @@ struct Tiling {
     uint32_t select = 0;  // SetPredication's bits, tile i is 3 << 2i, 0 for every tile
 };
 Tiling g_tiling;
+// last valid front buffer fetch constant per device, reused when D3DDevice_Suspend's background thread swaps the
+// unpopulated device copy
+std::unordered_map<uint32_t, std::array<uint32_t, 6>> g_last_front;
 
 void RequireLayout() {
     XDK_REQUIRE("d3d9", XDK_KEY(Device_FetchConstants), XDK_KEY(Device_VsConstants), XDK_KEY(Device_BoolConstants),
@@ -208,6 +213,13 @@ struct ShaderEntry {
 std::unordered_map<uint32_t, ShaderEntry> g_shaders;  // by the library's shader object
 uint32_t g_shader_serial = 0;
 
+struct ShaderCacheSlot {
+    uint32_t object = 0;
+    uint32_t code = 0;
+    ShaderEntry* entry = nullptr;
+};
+ShaderCacheSlot g_shader_cache[2];  // [0] pixel, [1] vertex, under g_lock
+
 std::vector<uint32_t> ReadWords(uint32_t at, uint32_t n) {
     std::vector<uint32_t> v(n);
     for (uint32_t i = 0; i < n; i++) v[i] = R32(at + i * 4);
@@ -221,7 +233,7 @@ bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e
     uint32_t virtual_size = R32(c + 4);
     if (R32(c) >> 8 != XDK_Shader_Magic || virtual_size > kMaxBytes) return false;
     uint32_t info = c + R32(c + XDK_Shader_Info);
-    uint32_t code_at = c + virtual_size;
+    uint32_t code_at = object_code ? object_code : c + virtual_size;
     uint32_t code_bytes = 0;
     if constexpr (XDK_ShaderInfo_Code != xdk::kUnknown) {
         code_at += R32(info + XDK_ShaderInfo_Code);
@@ -229,7 +241,6 @@ bool ReadContainer(uint32_t c, uint32_t object_code, bool vertex, ShaderEntry& e
     } else {
         code_bytes = R32(c + XDK_Shader_CodeSize);
     }
-    if (object_code) code_at = object_code;
     if (code_bytes > kMaxBytes) return false;
     std::vector<uint32_t> code = ReadWords(code_at, code_bytes / 4);
     if (vertex) {
@@ -268,14 +279,21 @@ void CreateShader(uint32_t container, uint32_t object, bool vertex) {
         LOGR("d3d: %s shader container %08X not understood", vertex ? "vertex" : "pixel", container);
         return;
     }
-    g_shaders[object] = std::move(e);
+    ShaderEntry& kept = g_shaders[object] = std::move(e);
+    g_shader_cache[vertex ? 1 : 0] = {object, 0, kept.shader ? &kept : nullptr};
 }
 
 // a shader object however the title made it, read again once it holds other microcode
 ShaderEntry* ObjectShader(uint32_t object, bool vertex) {
     uint32_t code = R32(object + (vertex ? kVsCode : kPsCode));
+    ShaderCacheSlot& slot = g_shader_cache[vertex ? 1 : 0];
+    if (slot.object == object && slot.code == code) return slot.entry;
     auto it = g_shaders.find(object);
-    if (it != g_shaders.end() && it->second.code == code) return it->second.shader ? &it->second : nullptr;
+    if (it != g_shaders.end() && it->second.code == code) {
+        ShaderEntry* entry = it->second.shader ? &it->second : nullptr;
+        slot = {object, code, entry};
+        return entry;
+    }
     ShaderEntry e;
     e.serial = ++g_shader_serial;
     e.code = code;
@@ -284,14 +302,20 @@ ShaderEntry* ObjectShader(uint32_t object, bool vertex) {
         LOGR("d3d: %s shader object %08X not understood", vertex ? "vertex" : "pixel", object);
     }
     ShaderEntry& kept = g_shaders[object] = std::move(e);
-    return kept.shader ? &kept : nullptr;
+    ShaderEntry* entry = kept.shader ? &kept : nullptr;
+    slot = {object, code, entry};
+    return entry;
 }
 
 ShaderEntry* FindShader(uint32_t object, bool vertex) {
     if (!object) return nullptr;
     if constexpr (kShaderObjects) return ObjectShader(object, vertex);
+    ShaderCacheSlot& slot = g_shader_cache[vertex ? 1 : 0];
+    if (slot.object == object) return slot.entry;
     auto it = g_shaders.find(object);
-    return it != g_shaders.end() && it->second.shader ? &it->second : nullptr;
+    ShaderEntry* entry = it != g_shaders.end() && it->second.shader ? &it->second : nullptr;
+    slot = {object, 0, entry};
+    return entry;
 }
 
 // D3D links the pair as the library's linker does (827448F8): both lists sorted by semantic, each pixel input takes
@@ -551,12 +575,20 @@ struct GpuLoad {
 // by device; the map under g_loads_lock, a device's list only its own thread touches, so loads never wait on g_lock
 std::unordered_map<uint32_t, std::vector<GpuLoad>> g_loads;
 std::mutex g_loads_lock;
+std::atomic<bool> g_has_loads{false};
 
 // the device's loads, null for none; only the device's thread changes them
 const std::vector<GpuLoad>* DeviceLoads(uint32_t dev) {
+    if (!g_has_loads.load(std::memory_order_acquire)) return nullptr;
+    static thread_local uint32_t tl_dev = 0;
+    static thread_local const std::vector<GpuLoad>* tl_loads = nullptr;
+    if (tl_dev == dev && tl_loads) return tl_loads;
     std::lock_guard lock(g_loads_lock);
     auto it = g_loads.find(dev);
-    return it != g_loads.end() ? &it->second : nullptr;
+    if (it == g_loads.end()) return nullptr;
+    tl_dev = dev;
+    tl_loads = &it->second;
+    return tl_loads;
 }
 
 // the loads cut to the registers the device still has clean, in load order
@@ -585,6 +617,148 @@ void LoadsFor(uint32_t dev, std::vector<GpuLoad>& out) { CleanLoads(dev, DeviceL
 
 void ApplyLoads(const std::vector<GpuLoad>& loads, uint8_t* consts) {
     for (const GpuLoad& l : loads) std::memcpy(consts + l.first * kRegBytes, HostPtr(l.address), l.count * kRegBytes);
+}
+
+struct RingState {
+    uint32_t seg_start = 0;  // last seen Device_RingSegmentStart
+    uint32_t read = 0;       // next unread dword address in the ring
+    uint32_t pred = 0;       // active predication mask (0 = all tiles)
+};
+std::unordered_map<uint32_t, RingState> g_rings;  // by device, under g_lock
+
+// Predication mask bits for the tile anchored at (0, 0), defaulting to tile 0 (bits 0..1).
+// The host renders all tiles into one full-screen target with zero window offset, so VPOS is
+// already in full-screen coordinates and predicated per-tile constants must keep tile 0's values.
+uint32_t OriginTileMask() {
+    for (size_t i = 0; i < g_tiling.tiles.size() && i < 16; i++) {
+        if (g_tiling.tiles[i].x1 == 0 && g_tiling.tiles[i].y1 == 0) return 3u << (2 * i);
+    }
+    return 3u;
+}
+
+// Remove or split any deferred GpuLoadShaderConstantF4 ranges superseded by [first, first + count).
+void DropCoveredLoads(uint32_t dev, uint32_t first, uint32_t count) {
+    std::lock_guard lock(g_loads_lock);
+    auto it = g_loads.find(dev);
+    if (it == g_loads.end() || it->second.empty()) return;
+    uint32_t end = first + count;
+    std::vector<GpuLoad> kept;
+    kept.reserve(it->second.size());
+    for (const GpuLoad& l : it->second) {
+        uint32_t l_end = l.first + l.count;
+        if (l_end <= first || l.first >= end) {
+            kept.push_back(l);
+            continue;
+        }
+        if (l.first < first) kept.push_back({l.first, first - l.first, l.address});
+        if (l_end > end) kept.push_back({end, l_end - end, l.address + (end - l.first) * kRegBytes});
+    }
+    it->second = std::move(kept);
+}
+
+// Reset the read cursor after D3D_MakeSpace rewinds the ring segment; preserve predication mask.
+void ResetRing(uint32_t dev, uint32_t seg_start) {
+    RingState& rs = g_rings[dev];
+    rs.seg_start = seg_start;
+    rs.read = seg_start;
+}
+
+// Write a Type-2 PM4 NOP at the dummy EndVertices ring slot so BeginVertices/EndVertices advancing
+// Device_RingWrite by 4 bytes never leaves stale garbage in the PM4 stream.
+void MarkVerticesEndNop(uint32_t dev, uint32_t at) {
+    uint32_t seg_start = R32(dev + kDevRingSegmentStart);
+    if (!seg_start || (at & 3) || at < seg_start) return;
+    if constexpr (kDevRingSegmentEnd != xdk::kUnknown) {
+        if (at + 4 > R32(dev + kDevRingSegmentEnd)) return;
+    }
+    W32(at, 0x80000000u);
+}
+
+// Parse any newly written PM4 packets in dev's command ring up to Device_RingWrite, applying inline
+// ALU float constants written directly to the ring (e.g. D3DDevice_GpuBeginShaderConstantF4 / PM4_SET_CONSTANT).
+// Must be called with g_lock held.
+void DrainRing(uint32_t dev) {
+    uint32_t seg_start = R32(dev + kDevRingSegmentStart);
+    uint32_t ring_write = R32(dev + kDevRingWrite);
+    if (!seg_start || !ring_write || (seg_start & 3) || (ring_write & 3)) return;
+    uint32_t end = ring_write + 4;  // Device_RingWrite points at the last written dword
+    if (end < seg_start) return;
+    if constexpr (kDevRingSegmentEnd != xdk::kUnknown) {
+        uint32_t seg_end = R32(dev + kDevRingSegmentEnd);
+        if (seg_end < seg_start || end > seg_end) return;
+    } else {
+        if (end - seg_start > 0x400000u) return;
+    }
+    static uint32_t last_dev = 0;
+    static RingState* last_rs = nullptr;
+    RingState& rs = (last_dev == dev && last_rs) ? *last_rs : (last_dev = dev, *(last_rs = &g_rings[dev]));
+    if (rs.seg_start == seg_start && rs.read == end) return;
+    if (rs.seg_start != seg_start || rs.read < seg_start || rs.read > end) {
+        rs.seg_start = seg_start;
+        rs.read = seg_start;
+        rs.pred = g_tiling.select;
+    }
+    while (rs.read < end) {
+        uint32_t hdr = R32(rs.read);
+        uint32_t type = hdr >> 30;
+        if (type == 2) {
+            // Type-2 NOP / alignment filler (1 dword)
+            rs.read += 4;
+            continue;
+        }
+        if (type == 0) {
+            uint32_t count = ((hdr >> 16) & 0x3FFFu) + 1;
+            uint32_t bytes = (1 + count) * 4;
+            if (bytes > end - rs.read) {
+                rs.read = end;
+                break;
+            }
+            rs.read += bytes;
+            continue;
+        }
+        if (type == 1) {
+            if (12 > end - rs.read) {
+                rs.read = end;
+                break;
+            }
+            rs.read += 12;
+            continue;
+        }
+        // Type-3 command packet
+        uint32_t count = ((hdr >> 16) & 0x3FFFu) + 1;  // body dwords after header
+        uint32_t bytes = (1 + count) * 4;
+        if (bytes > end - rs.read) {
+            rs.read = end;
+            break;
+        }
+        uint32_t opcode = (hdr >> 8) & 0x7Fu;
+        bool predicated = (hdr & 1u) != 0;
+        if (opcode == 0x60 && count >= 1) {
+            // PM4_SET_PREDICATION (emitted by D3DDevice_SetPredication: 0xC0006000, mask; -1 clears)
+            uint32_t mask = R32(rs.read + 4);
+            rs.pred = (mask == 0xFFFFFFFFu) ? 0u : mask;
+        } else if (opcode == 0x2D && count >= 5) {
+            // PM4_SET_CONSTANT: body[0] = (type << 16) | (reg_index << 2); type 0 = ALU float4s (0..255 VS, 256..511 PS)
+            uint32_t reg_word = R32(rs.read + 4);
+            uint32_t data_dwords = count - 1;
+            if ((reg_word >> 16) == 0 && (reg_word & 3u) == 0 && (data_dwords & 3u) == 0) {
+                uint32_t reg = (reg_word >> 2) & 0x1FFu;
+                uint32_t regs = data_dwords / 4;
+                if (reg + regs <= 2 * kStageRegs) {
+                    uint32_t pred_mask = rs.pred;
+                    bool apply = !predicated || !g_tiling.on || pred_mask == 0 || (pred_mask & OriginTileMask()) != 0;
+                    if (apply) {
+                        std::memcpy(HostPtr(dev + kDevConsts + reg * kRegBytes), HostPtr(rs.read + 8),
+                                    regs * kRegBytes);
+                        DropCoveredLoads(dev, reg, regs);
+                        LOG_FIRST(1, "d3d: applied ring PM4_SET_CONSTANT %s c%u (%u regs, pred=%08X)",
+                                  reg >= kStageRegs ? "ps" : "vs", reg % kStageRegs, regs, pred_mask);
+                    }
+                }
+            }
+        }
+        rs.read += bytes;
+    }
 }
 
 // a draw's shaders and their link, under g_lock; false when the vertex shader is not known
@@ -745,6 +919,7 @@ bool Snapshot(uint32_t dev, const gpu::DrawArgs& a, uint32_t up_data, uint32_t u
     uint64_t read[4] = {};  // vertex then pixel, as ShaderInfo::constants
     {
         std::lock_guard lock(g_lock);
+        DrainRing(dev);
         gpu::Backend* backend = Backend();
         ShaderEntry* vs = nullptr;
         if (!ReadShaders(dev, r.state, vs)) return false;
@@ -872,6 +1047,7 @@ uint32_t RoomFor(uint32_t dev, uint32_t bytes) {
 
 // the device's last BeginVertices draw, written by now: drawn, or kept by the command buffer recording it
 void FlushVertices(uint32_t dev) {
+    if (g_pending.empty()) return;
     auto it = g_pending.find(dev);
     if (it == g_pending.end()) return;
     PendingVertices p = std::move(it->second);
@@ -940,8 +1116,22 @@ void Draw(uint32_t dev, gpu::DrawArgs& a, uint32_t up_data = 0, uint32_t up_byte
         RecordDraw(dev, buffer, a, up_data, up_bytes, up_stride);
         return;
     }
+    const bool perf = diag::Perf() || gpu::g_perf_overlay.load(std::memory_order_relaxed);
+    struct ScopeTimer {
+        std::atomic<uint64_t>& dst;
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        ~ScopeTimer() {
+            if (on) {
+                dst.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
+            }
+        }
+    } timer{gpu::g_perf_title_d3d_ns, perf,
+            perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}};
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
+    DrainRing(dev);
     gpu::Backend* backend = Backend();
     static gpu::State s;  // kept from draw to draw, under g_lock: its 4 KB of registers are cleared once
     static uint32_t raw[gpu::kRegCount];  // s's registers in guest order
@@ -984,6 +1174,7 @@ void PassFence(uint32_t writeback, uint32_t fence) {
     if (!flags) return;
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
+    DrainRing(dev);
     gpu::State s;
     ReadRegisters(dev, s);
     float rgba[4] = {};
@@ -1022,6 +1213,7 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     if (!c.tex) return;
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
+    DrainRing(dev);
     gpu::State s;
     ReadRegisters(dev, s);
     gpu::ResolveArgs r;
@@ -1043,10 +1235,18 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
     r.rect = c.rect ? *c.rect : gpu::Rect{0, 0, int32_t(width), int32_t(r.dst_height)};
     r.dst_x = c.dst_x;
     r.dst_y = c.dst_y;
+    constexpr uint32_t kDimension2D = 1;
     constexpr uint32_t kDimensionCube = 3;  // fetch dword 5 bits 9 to 10
-    if ((R32(f + 20) >> 9 & 3) == kDimensionCube && width == r.dst_height && c.face < 6) {
+    uint32_t dim = R32(f + 20) >> 9 & 3;
+    uint32_t depth = (d2 >> 26 & 0x3F) + 1;
+    if (dim == kDimensionCube && width == r.dst_height && c.face < 6) {
         r.dst_faces = 6;
         r.dst_face = c.face;
+        r.dst_cube = true;
+    } else if (dim == kDimension2D && depth > 1 && c.face < depth) {
+        r.dst_faces = depth;
+        r.dst_face = c.face;
+        r.dst_cube = false;
     }
     if (c.flags & kResolveClearTarget && r.source != kResolveSourceDepth) r.clear |= 1u << r.source;
     if (c.flags & kResolveClearDepth) r.clear |= kClearDepth | kClearStencil;
@@ -1087,8 +1287,12 @@ void ResolveTo(uint32_t dev, const ResolveCall& c) {
 }  // namespace
 
 // Shaders: the library makes its object, the host translates the container's microcode as created
+#ifdef SUB_D3DDevice_CreateVertexShader
 HLE_AFTER(D3DDevice_CreateVertexShader) { CreateShader(a[0], uint32_t(ctx.r[3]), true); }
+#endif
+#ifdef SUB_D3DDevice_CreatePixelShader
 HLE_AFTER(D3DDevice_CreatePixelShader) { CreateShader(a[0], uint32_t(ctx.r[3]), false); }
+#endif
 
 // (device, primitive, start vertex, vertex count)
 HLE_FUNC(D3DDevice_DrawVertices) {
@@ -1247,6 +1451,7 @@ HLE_FUNC(D3DDevice_BeginTiling) {
     {
         std::lock_guard lock(g_lock);
         FlushVertices(dev);
+        DrainRing(dev);
         g_tiling = {};
         for (uint32_t i = 0; i < count; i++) {
             gpu::Rect r = ReadRect(a[3] + i * 16);
@@ -1276,6 +1481,7 @@ HLE_FUNC(D3DDevice_EndTiling) {
     {
         std::lock_guard lock(g_lock);
         FlushVertices(dev);
+        DrainRing(dev);
         gpu::Rect area{};
         for (size_t i = 0; i < g_tiling.tiles.size(); i++) {
             gpu::Rect r = a[2] ? ReadRect(a[2] + uint32_t(i) * 16) : g_tiling.tiles[i];
@@ -1325,10 +1531,17 @@ PPC_EXTERN_FUNC(GUEST_ORIG(D3DDevice_SetPredication));
 // (device, tile bits): tile i is 3 << 2i; the draws that follow cover only the selected tiles. The library keeps its
 // own fields of it.
 PPC_FUNC(GUEST(D3DDevice_SetPredication)) {
+    uint32_t dev = uint32_t(ctx.r[3]);
     uint32_t select = uint32_t(ctx.r[4]);
+    {
+        std::lock_guard lock(g_lock);
+        DrainRing(dev);
+    }
     GUEST_ORIG(D3DDevice_SetPredication)(ctx, base);
     std::lock_guard lock(g_lock);
     g_tiling.select = select;
+    DrainRing(dev);
+    g_rings[dev].pred = select;
 }
 #endif
 
@@ -1342,12 +1555,26 @@ HLE_FUNC(D3DDevice_Swap) {
         // another thread may swap while the title writes them
         if (VerticesEnded(a[0])) FlushVertices(a[0]);
         UseCpuFences(a[0]);
+        uint32_t front[6] = {};
+        bool has_front = false;
         if (a[1]) {
-            uint32_t front[6];
             for (uint32_t i = 0; i < 6; i++) front[i] = R32(a[1] + XDK_Texture_FetchConstant + i * 4);
-            front[1] = mem::PhysicalFromVirtual(front[1] & 0xFFFFF000) | (front[1] & 0xFFF);
-            Backend()->Present(front);
+            if (uint32_t virt = front[1] & 0xFFFFF000) {
+                if (uint32_t phys = mem::PhysicalFromVirtual(virt)) {
+                    front[1] = phys | (front[1] & 0xFFF);
+                    std::memcpy(g_last_front[a[0]].data(), front, sizeof(front));
+                    has_front = true;
+                }
+            }
         }
+        if (!has_front) {
+            if (auto it = g_last_front.find(a[0]); it != g_last_front.end()) {
+                std::memcpy(front, it->second.data(), sizeof(front));
+                has_front = true;
+                LOG_FIRST(1, "d3d: swap with empty front buffer, reusing last front %08X", front[1] & 0xFFFFF000);
+            }
+        }
+        if (has_front) Backend()->Present(front);
     }
     app::Pace();
     return 0;
@@ -1358,6 +1585,10 @@ HLE_FUNC(D3DDevice_Swap) {
 HLE_FUNC(D3D_MakeSpace) {
     constexpr uint32_t kScratchRing = 0x10000;
     uint32_t dev = a[0];
+    {
+        std::lock_guard lock(g_lock);
+        DrainRing(dev);
+    }
     UseCpuFences(dev);
     if constexpr (kDevRingBase != xdk::kUnknown) {
         // a device that only records command buffers has no ring: a scratch one, which nothing reads
@@ -1373,6 +1604,10 @@ HLE_FUNC(D3D_MakeSpace) {
         W32(dev + kDevRingLimit, ring + segment - kRingReserve);
     } else {
         W32(dev + kDevRingWrite, R32(dev + kDevRingSegmentStart) - 4);
+    }
+    {
+        std::lock_guard lock(g_lock);
+        ResetRing(dev, R32(dev + kDevRingSegmentStart));
     }
     // the fence the library's kick would have written
     if constexpr (XDK_Device_KickFences == 1) W32(dev + kDevFence, R32(dev + kDevFence) + 2);
@@ -1420,6 +1655,7 @@ HLE_FUNC(D3DDevice_GpuLoadShaderConstantF4) {
         std::lock_guard lock(g_loads_lock);
         list = &g_loads[a[0]];
     }
+    g_has_loads.store(true, std::memory_order_release);
     std::vector<GpuLoad>& loads = *list;
     std::erase_if(loads, [&](const GpuLoad& l) { return l.first >= first && l.first + l.count <= first + count; });
     loads.push_back({first, count, a[3]});
@@ -1434,10 +1670,12 @@ HLE_FUNC(D3DDevice_BeginVertices) {
     uint32_t bytes = a[2] * a[3];
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
+    DrainRing(dev);
     uint32_t room = RoomFor(dev, bytes);
     // the title's own end sets the ring write pointer to this: a dword on, so the end shows
     uint32_t ring_at = R32(dev + kDevRingWrite);
     W32(dev + kDevVerticesEnd, ring_at + 4);
+    MarkVerticesEndNop(dev, ring_at + 4);
     PendingVertices p;
     gpu::DrawArgs d;
     d.prim = a[1];
@@ -1466,11 +1704,13 @@ HLE_FUNC(D3DDevice_BeginIndexedVertices) {
     uint32_t index_bytes = a[4] * (index32 ? 4 : 2);
     std::lock_guard lock(g_lock);
     FlushVertices(dev);
+    DrainRing(dev);
     uint32_t room = RoomFor(dev, index_at + index_bytes);
     W32(a[7], room + index_at);
     W32(a[8], room);
     uint32_t ring_at = R32(dev + kDevRingWrite);
     W32(dev + kDevVerticesEnd, ring_at + 4);
+    MarkVerticesEndNop(dev, ring_at + 4);
     PendingVertices p;
     gpu::DrawArgs d;
     d.prim = a[1];

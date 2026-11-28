@@ -47,7 +47,6 @@ constexpr wchar_t kClangFlags[] =
     L"-ffp-contract=off -fno-math-errno -mno-stack-arg-probe -fno-strict-aliasing -DNDEBUG -DPPC_GAME_CODE "
     L"-nostdinc -nostdinc++ -w -mllvm -inline-threshold=500";
 constexpr wchar_t kLinkFlags[] = L"/dll /noentry /nodefaultlib /machine:x64 /opt:noicf";
-constexpr uint64_t kJobMemory = 512ull << 20;  // a compiler's peak on the biggest file is about half of this
 constexpr uint64_t kDiskNeeded = 1ull << 30;    // both images' sources, objects and DLLs, with room to spare
 
 // the window's colours, the game's where GameInfo::compiler_colours sets them
@@ -220,6 +219,7 @@ struct Job {
     fs::path source;
     fs::path object;
     uint64_t bytes = 0;
+    bool use_pch = false;
 };
 
 uint32_t PartitionCount(const Image& image) {
@@ -257,14 +257,14 @@ void AddJobs(const Image& image, std::vector<Job>& jobs) {
     }
 }
 
-// compilers that run at once: one a logical processor, as many as the free memory holds
-size_t Slots() {
-    MEMORYSTATUSEX mem{sizeof(mem)};
-    GlobalMemoryStatusEx(&mem);
-    size_t by_memory = size_t(mem.ullAvailPhys / kJobMemory);
-    size_t by_cpu = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    return std::clamp<size_t>(std::min(by_memory, by_cpu), 1, MAXIMUM_WAIT_OBJECTS);
+size_t CpuThreads() {
+    size_t n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    if (!n) n = std::thread::hardware_concurrency();
+    return std::max<size_t>(n, 1);
 }
+
+// compilers that run at once: every available logical processor (WaitForMultipleObjects caps at 64)
+size_t Slots() { return std::clamp<size_t>(CpuThreads(), 1, MAXIMUM_WAIT_OBJECTS); }
 
 // starts and waits on the build's processes; closing the job, or this process ending, ends them all
 class Processes {
@@ -291,7 +291,7 @@ public:
         si.hStdOutput = log_;
         si.hStdError = log_;
         PROCESS_INFORMATION pi{};
-        DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS;
+        DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED;
         if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, flags, nullptr, dir.c_str(), &si, &pi)) {
             LOGE("game code: could not start %ls (%lu)", command.c_str(), GetLastError());
             return nullptr;
@@ -354,10 +354,46 @@ bool Translate(std::vector<Target>& targets, Processes& run) {
     return ok;
 }
 
-std::wstring CompileCommand(const Job& job) {
+enum class PchResult { Ready, Fallback, Cancelled };
+
+std::wstring BaseClangCommand() {
     fs::path include = CompilerDir() / "include";
-    std::wstring command = Quote(CompilerDir() / "clang.exe") + L" " + kClangFlags;
-    command += L" -isystem " + Quote(include / "freestanding") + L" -I" + Quote(include) + L" -c ";
+    return Quote(CompilerDir() / "clang.exe") + L" " + kClangFlags + L" -isystem " + Quote(include / "freestanding") +
+           L" -I" + Quote(include);
+}
+
+std::wstring PchCommand() {
+    return BaseClangCommand() + L" -x c++-header ppc_recomp_shared.h -o ppc_recomp_shared.h.pch.tmp";
+}
+
+PchResult BuildPch(const Image& image, Processes& run) {
+    fs::path work = WorkDir(image);
+    fs::path pch = work / "ppc_recomp_shared.h.pch";
+    std::error_code ec;
+    fs::file_time_type built = fs::last_write_time(pch, ec);
+    if (!ec && built > SharedInputsTime(image)) return PchResult::Ready;
+    std::vector<HANDLE> process{run.Start(PchCommand(), work)};
+    if (process[0]) {
+        if (!run.WaitAll(process)) return PchResult::Cancelled;
+        if (Processes::Succeeded(process[0])) {
+            fs::path temp = pch;
+            temp += ".tmp";
+            fs::rename(temp, pch, ec);
+            if (!ec) return PchResult::Ready;
+        } else {
+            fs::path temp = pch;
+            temp += ".tmp";
+            fs::remove(temp, ec);
+        }
+    }
+    LOGR("Game code: PCH unavailable, compiling without PCH");
+    return PchResult::Fallback;
+}
+
+std::wstring CompileCommand(const Job& job) {
+    std::wstring command = BaseClangCommand();
+    if (job.use_pch) command += L" -include-pch ppc_recomp_shared.h.pch";
+    command += L" -c ";
     return command + job.source.filename().wstring() + L" -o " + job.object.filename().wstring() + L".tmp";
 }
 
@@ -379,7 +415,7 @@ bool FinishJob(const Job& job, HANDLE process) {
 bool Compile(std::vector<Job>& jobs, Processes& run) {
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.bytes > b.bytes; });
     size_t slots = Slots();
-    LOGR("Game code: compiling %zu files, %zu at a time", jobs.size(), slots);
+    LOGR("Game code: compiling %zu files, %zu/%zu threads", jobs.size(), slots, CpuThreads());
     for (const Job& job : jobs) g_progress.bytes_total += job.bytes;
     g_progress.files_total = uint32_t(jobs.size());
     g_progress.first_wave = uint32_t(std::min(slots, jobs.size()));
@@ -438,7 +474,17 @@ bool Build(std::vector<Target>& targets) {
     Processes run;
     if (!Translate(targets, run)) return false;
     std::vector<Job> jobs;
-    for (const Target& target : targets) AddJobs(*target.image, jobs);
+    for (const Target& target : targets) {
+        size_t first = jobs.size();
+        AddJobs(*target.image, jobs);
+        if (jobs.size() > first) {
+            PchResult pch = BuildPch(*target.image, run);
+            if (pch == PchResult::Cancelled) return false;
+            if (pch == PchResult::Ready) {
+                for (size_t i = first; i < jobs.size(); i++) jobs[i].use_pch = true;
+            }
+        }
+    }
     if (!Compile(jobs, run)) return false;
     g_progress.stage = Stage::Linking;
     for (const Target& target : targets)
