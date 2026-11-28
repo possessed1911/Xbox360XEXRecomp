@@ -179,7 +179,6 @@ struct Voice {
     std::vector<int16_t> pcm;  // XMA decoded, interleaved
     uint32_t xma_packet = 0;   // next XMA packet in the current buffer
     uint32_t xma_budget = 0;   // XMA packets it may still decode this frame
-    bool xma_flushed = false;
 };
 
 struct Callback {
@@ -406,7 +405,6 @@ bool NextPacket(Voice& v) {
         v.frame = 0;
     }
     v.xma_packet = 0;
-    v.xma_flushed = false;
     v.pcm.clear();
     return !v.packets.empty();
 }
@@ -425,16 +423,9 @@ bool XmaReady(Voice& v, uint32_t f) {
     const Packet& p = v.packets.front();
     uint32_t packets = p.bytes / kXmaPacketBytes;
     while (v.pcm.size() / v.channels <= f) {
-        if (v.xma_packet < packets) {
-            if (!v.xma_budget) return false;
-            v.xma_budget--;
-            v.xma->Packet(static_cast<const uint8_t*>(HostPtr(p.buffer + v.xma_packet++ * kXmaPacketBytes)), v.pcm);
-            continue;
-        }
-        // the stream ends with this buffer: the frames held back for a full packet come out
-        if (v.xma_flushed || v.packets.size() > 1 || p.loops) return false;
-        v.xma->Flush(v.pcm);
-        v.xma_flushed = true;
+        if (v.xma_packet >= packets || !v.xma_budget) return false;
+        v.xma_budget--;
+        v.xma->Packet(static_cast<const uint8_t*>(HostPtr(p.buffer + v.xma_packet++ * kXmaPacketBytes)), v.pcm);
     }
     return true;
 }

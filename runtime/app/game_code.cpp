@@ -1,8 +1,8 @@
-// The recompiled game code is built on the player's PC, so a release carries none of it: xex_recomp translates each
-// xex of GameInfo::images to C++, clang compiles that and lld links it into <exe>.dll beside the executables, all from
-// the compiler folder. The first start does this behind a progress window. Finished objects are kept, so a closed
-// window or a crash loses only the files in progress and the next start carries on. Choose asks a launch question in
-// the same window's look.
+// The recompiled game code is built on the player's PC, so a release carries none of it: xex_recomp translates the
+// started executable's xex of GameInfo::images to C++, clang compiles that and lld links it into <exe>.dll beside it,
+// all from the compiler folder. Each executable's first start does this behind a progress window. Finished objects
+// are kept, so a closed window or a crash loses only the files in progress and the next start carries on. Choose asks
+// a launch question in the same window's look.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -94,6 +94,7 @@ std::wstring g_failure;  // the step that failed, written by the build thread be
 HWND g_window = nullptr;
 bool g_start = false;  // the player picked Start once the game was ready
 bool g_delete_compiler = false;  // ticked on the ready page
+bool g_others_unbuilt = false;   // another executable's DLL still needs the compiler folder, so it cannot be deleted
 Palette g_colours;
 // how lit each ready page control is, 0 to 1, fading with the cursor over it
 struct Glow {
@@ -160,27 +161,44 @@ bool RecordFailure(const std::wstring& what) {
 struct Target {
     const Image* image = nullptr;
     std::vector<uint8_t> xex;
+    std::vector<uint8_t> update;  // the title update package the xex is patched with, if any
     std::string stamp;
 };
 
-// a DLL serves the executable it was linked against and the xex it was translated from
-bool StampFor(const Image& image, const std::vector<uint8_t>& xex, std::string& stamp) {
+// a DLL serves the executable it was linked against and the xex and update it was translated from
+bool StampFor(const Image& image, const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update,
+              std::string& stamp) {
     WIN32_FILE_ATTRIBUTE_DATA exe{};
     fs::path path = ExeDir() / (image.exe + L".exe");
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &exe)) return false;
     uint64_t size = (uint64_t(exe.nFileSizeHigh) << 32) | exe.nFileSizeLow;
     uint64_t time = (uint64_t(exe.ftLastWriteTime.dwHighDateTime) << 32) | exe.ftLastWriteTime.dwLowDateTime;
     stamp = std::to_string(size) + " " + std::to_string(time) + " " + Sha1(xex);
+    if (!update.empty()) stamp += " " + Sha1(update);
     return true;
 }
 
-// build.bat's DLL has no stamp: it is current when newer than the executable it was linked against
+// the SHA-1 of the title update package a DLL was built with, "" for none
+std::string BuiltUpdate(const fs::path& dll) {
+    HMODULE m = LoadLibraryExW(dll.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!m) return {};
+    auto* sha1 = reinterpret_cast<const char*>(GetProcAddress(m, "PPCUpdate"));
+    std::string built = sha1 ? sha1 : "";
+    FreeLibrary(m);
+    return built;
+}
+
+// build.bat's DLL has no stamp: it is current when newer than the executable it was linked against and built with
+// the title update the game has, or none
 bool Current(const Target& target) {
     std::error_code ec;
     fs::file_time_type built = fs::last_write_time(CodeDll(*target.image), ec);
     if (ec) return false;
     std::ifstream f(StampFile(*target.image));
-    if (!f) return built > fs::last_write_time(ExeDir() / (target.image->exe + L".exe"), ec);
+    if (!f) {
+        if (built <= fs::last_write_time(ExeDir() / (target.image->exe + L".exe"), ec)) return false;
+        return BuiltUpdate(CodeDll(*target.image)) == (target.update.empty() ? "" : Sha1(target.update));
+    }
     std::string line;
     return std::getline(f, line) && line == target.stamp;
 }
@@ -208,7 +226,8 @@ std::vector<Target> StaleTargets(const GameFiles& game, const std::vector<Image>
             LOGR("Game code: no %s in the game files, %ls is not built", image.xex.c_str(), image.exe.c_str());
             continue;
         }
-        if (!StampFor(image, target.xex, target.stamp) || Current(target)) continue;
+        target.update = game.update;
+        if (!StampFor(image, target.xex, target.update, target.stamp) || Current(target)) continue;
         stale.push_back(std::move(target));
     }
     return stale;
@@ -336,7 +355,14 @@ bool Translate(std::vector<Target>& targets, Processes& run) {
         fs::path xex = work / target.image->xex;
         std::ofstream(xex, std::ios::binary).write(reinterpret_cast<const char*>(target.xex.data()), target.xex.size());
         std::wstring command = Quote(CompilerDir() / "xex_recomp.exe") + L" " + Quote(target.image->config);
-        command += L" " + Quote(xex) + L" " + Quote(work) + L" --xdk " + Quote(CompilerDir() / "xdk");
+        command += L" " + Quote(xex) + L" " + Quote(work);
+        command += L" --xdk " + Quote(CompilerDir() / "xdk");
+        if (!target.update.empty()) {
+            fs::path update = work / "title_update";
+            std::ofstream(update, std::ios::binary)
+                .write(reinterpret_cast<const char*>(target.update.data()), target.update.size());
+            command += L" --update " + Quote(update);
+        }
         HANDLE process = run.Start(command, work);
         if (!process) return RecordFailure(L"xex_recomp.exe could not be started.");
         processes.push_back(process);
@@ -599,6 +625,7 @@ void PaintButton(HDC dc, const RECT& box, const std::wstring& text, float glow) 
 void PaintChoices(HDC dc, const Layout& l, int unit) {
     PaintButton(dc, l.start, Label(L"Start", L"A"), g_glow.start);
     PaintButton(dc, l.exit, Label(L"Exit", L"B"), g_glow.exit);
+    if (g_others_unbuilt) return;
     int middle = (l.delete_toggle.top + l.delete_toggle.bottom) / 2;
     RECT box{l.delete_toggle.left, middle - unit / 2, l.delete_toggle.left + unit, middle + unit / 2};
     FillBox(dc, box, Blend(g_colours.bar_empty, g_colours.bar_full, g_glow.toggle));
@@ -670,6 +697,8 @@ void DeleteCompiler() {
     else LOGR("Game code: compiler folder deleted");
 }
 
+void ToggleDelete() { g_delete_compiler = !g_delete_compiler && !g_others_unbuilt; }
+
 void DestroyWithFont(HWND hwnd) {
     DeleteObject(reinterpret_cast<HFONT>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)));
     DestroyWindow(hwnd);
@@ -690,7 +719,7 @@ void OnClick(HWND hwnd, LPARAM lp) {
     POINT at{short(LOWORD(lp)), short(HIWORD(lp))};
     if (PtInRect(&l.start, at)) CloseWindowWith(hwnd, true);
     else if (PtInRect(&l.exit, at)) CloseWindowWith(hwnd, false);
-    else if (PtInRect(&l.delete_toggle, at)) g_delete_compiler = !g_delete_compiler;
+    else if (PtInRect(&l.delete_toggle, at)) ToggleDelete();
 }
 
 float Approach(float glow, bool lit, float step) {
@@ -723,7 +752,7 @@ void PollController(HWND hwnd) {
     uint16_t pressed = now & ~held;
     held = now;
     if (g_progress.stage != Stage::Ready) return;
-    if (pressed & input::kX) g_delete_compiler = !g_delete_compiler;
+    if (pressed & input::kX) ToggleDelete();
     if (pressed & input::kA) CloseWindowWith(hwnd, true);
     else if (pressed & input::kB) CloseWindowWith(hwnd, false);
 }
@@ -745,7 +774,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             OnClick(hwnd, lp);
             return 0;
         case WM_KEYDOWN:
-            if (ready && wp == VK_SPACE) g_delete_compiler = !g_delete_compiler;
+            if (ready && wp == VK_SPACE) ToggleDelete();
             if (ready && (wp == VK_RETURN || wp == VK_ESCAPE)) CloseWindowWith(hwnd, wp == VK_RETURN);
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
@@ -972,6 +1001,10 @@ bool PrepareGameCode(const GameFiles& game) {
     WaitForSingleObject(lock, INFINITE);
     std::vector<Image> images = Images();
     std::vector<Target> stale = StaleTargets(game, images);
+    // only this executable's DLL; the others build when their executable first starts
+    auto others = std::remove_if(stale.begin(), stale.end(), [](const Target& t) { return !IsThisExe(*t.image); });
+    g_others_unbuilt = others != stale.end();
+    stale.erase(others, stale.end());
     for (const Target& target : stale) LOGR("Game code: building %ls.dll", target.image->exe.c_str());
     bool built = stale.empty() || BuildWithWindow(stale);
     ReleaseMutex(lock);

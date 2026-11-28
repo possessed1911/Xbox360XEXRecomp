@@ -59,6 +59,16 @@ constexpr uint32_t kSamplerHeapSlots = 2048;  // D3D12's most shader visible sam
 constexpr uint32_t kMotionTarget = 4;  // past the title's four
 
 
+// a pixel shader's set greater (or equal) of one value against a register its last 2D fetches from a flagged texture
+// wrote, after a getWeights of a flagged texture: a percentage closer filter's compare, as ShaderHooks::Compare sees it
+struct CompareSite {
+    uint32_t texture = 0;  // ShaderInfo::textures index of the fetches
+    uint8_t flags = 0;     // ShaderOptions::tex_flags
+    std::string sampler;
+    std::string coords;  // float3, the last of those fetches' coordinates
+    std::string value;   // float, what the fetched values are compared against
+};
+
 // what a renderer extension adds to every translated shader
 struct ShaderHooks {
     virtual ~ShaderHooks() = default;
@@ -68,6 +78,10 @@ struct ShaderHooks {
     virtual std::string Globals() const { return {}; }
     // after a fetch from texture i with the flags Sampled gave it: the result in ft
     virtual std::string Fetched(uint32_t /*i*/, uint8_t /*flags*/) const { return {}; }
+    // a float4 in place of a CompareSite's compare, which may read g_pixel; empty keeps it
+    virtual std::string Compare(const CompareSite&) const { return {}; }
+    // ahead of a shader whose compare Compare replaced
+    virtual std::string Helpers() const { return {}; }
     // the vertex position in pos before the host maps it
     virtual std::string Position() const { return {}; }
     // the colours in oC[0..3] before the alpha test
@@ -77,6 +91,15 @@ inline const ShaderHooks* g_shader_hooks = nullptr;
 
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
                             ShaderInfo& info);
+
+// what a pixel shader's first instruction fetches its first texture at: an interpolator and two of its components, reg
+// -1 when that instruction is no such fetch. A ray tracer runs a draw's alpha test on that texture alone
+struct FirstFetch {
+    int8_t reg = -1;
+    uint8_t x = 0;
+    uint8_t y = 1;
+};
+FirstFetch FindFirstFetch(const uint32_t* code, size_t dwords);
 
 // b1, shared by both stages: one bool bank of 256 and 32 loop constants (count, start, step bytes)
 struct FlowConstants {

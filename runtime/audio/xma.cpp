@@ -77,7 +77,7 @@ bool LoopBack(Context& c) {
     if (!c.loops || c.packet != c.loop_end) return false;
     if (c.loops != kLoopForever) c.loops--;
     c.packet = c.loop_start;
-    c.decoder->Flush(c.pcm);
+    c.decoder->Jump();
     return true;
 }
 
@@ -99,12 +99,10 @@ uint32_t FreeBlocks(const Context& c) {
     return c.read > c.write ? c.read - c.write : c.blocks - c.write + c.read;
 }
 
-// enough decoded for a subframe; false once the input has run dry
+// enough decoded for a subframe; false while the input is dry, the decoder keeping its place for the next packet
 bool Decoded(Context& c, size_t samples) {
     while (c.pcm.size() - c.pcm_at < samples) {
-        if (ReadPacket(c)) continue;
-        c.decoder->Flush(c.pcm);
-        return c.pcm.size() - c.pcm_at >= samples;
+        if (!ReadPacket(c)) return false;
     }
     return true;
 }
@@ -114,14 +112,19 @@ void Run(Context& c) {
     if (!c.enabled || !c.decoder) return;
     size_t samples = kSubframeSamples * c.channels;
     uint32_t step = uint32_t(samples * 2 / kBlockBytes);
+    uint32_t bytes = c.blocks * kBlockBytes;
     while (Decoded(c, samples)) {
         // write never catches up to read, as titles take equal offsets as empty
         if (FreeBlocks(c) <= step) {
             c.output_valid = false;
             break;
         }
-        uint32_t at = c.output + c.write * kBlockBytes;
-        for (size_t i = 0; i < samples; i++) W16(at + uint32_t(i) * 2, uint16_t(c.pcm[c.pcm_at + i]));
+        // a stereo subframe wraps past the end of an odd block count
+        uint32_t at = c.write * kBlockBytes;
+        for (size_t i = 0; i < samples; i++) {
+            uint32_t offset = (at + uint32_t(i) * 2) % bytes;
+            W16(c.output + offset, uint16_t(c.pcm[c.pcm_at + i]));
+        }
         c.pcm_at += samples;
         c.write = (c.write + step) % c.blocks;
     }
