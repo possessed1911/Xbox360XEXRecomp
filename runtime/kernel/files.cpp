@@ -891,6 +891,9 @@ KERNEL_EXPORT(0xDB, NtFlushBuffersFile) {
     return kSuccess;
 }
 
+// (partition, pages): XSetFileCacheSize's file cache; the host OS caches reads itself
+KERNEL_EXPORT(0x21, FscSetCacheElementCount) { return kSuccess; }
+
 // (handle, event, apc, apc_context, iosb, code, in, in_length, out, out_length)
 KERNEL_EXPORT(0xD9, NtDeviceIoControlFile) {
     uint32_t code = a[5];
