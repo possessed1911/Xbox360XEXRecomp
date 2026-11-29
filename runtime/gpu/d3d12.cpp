@@ -1232,8 +1232,15 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     if (!CreateRootSignature()) return false;
     CreateFrames();
     LoadPipelineCache();
-    ImGui_ImplDX12_Init(dev_.Get(), kFrames, kSwapFormat, ui_heap_.Get(),
-                        ui_heap_->GetCPUDescriptorHandleForHeapStart(), ui_heap_->GetGPUDescriptorHandleForHeapStart());
+    ImGui_ImplDX12_InitInfo ui_init{};
+    ui_init.Device = dev_.Get();
+    ui_init.CommandQueue = queue_.Get();
+    ui_init.NumFramesInFlight = kFrames;
+    ui_init.RTVFormat = kSwapFormat;
+    ui_init.SrvDescriptorHeap = ui_heap_.Get();
+    ui_init.LegacySingleSrvCpuDescriptor = ui_heap_->GetCPUDescriptorHandleForHeapStart();
+    ui_init.LegacySingleSrvGpuDescriptor = ui_heap_->GetGPUDescriptorHandleForHeapStart();
+    ImGui_ImplDX12_Init(&ui_init);
     scale_ = app::RenderScale(guest_h_);
     msaa_set_ = app::Get().msaa;
     msaa_ = Samples(msaa_set_);

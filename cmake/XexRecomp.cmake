@@ -9,7 +9,7 @@ file(WRITE ${CMAKE_BINARY_DIR}/sdk_dir.txt "${XEX_SDK_DIR_NATIVE}\n")
 include(FetchContent)
 FetchContent_Declare(tomlplusplus GIT_REPOSITORY https://github.com/marzer/tomlplusplus.git GIT_TAG v3.4.0
     GIT_SHALLOW TRUE)
-FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.91.0 GIT_SHALLOW TRUE)
+FetchContent_Declare(imgui GIT_REPOSITORY https://github.com/ocornut/imgui.git GIT_TAG v1.93.1 GIT_SHALLOW TRUE)
 # SDL3 for controllers, static so it links into the exe
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
@@ -25,6 +25,9 @@ FetchContent_Declare(ffmpeg
     URL https://github.com/possessed1911/AATS-XEXRecomp/releases/download/ffmpeg_dep/ffmpeg_dep.zip
     URL_HASH SHA256=086cf02e0f55a00f316f74e29e583360214552a95061abbe38fd7c19b08c7c74)
 FetchContent_MakeAvailable(tomlplusplus imgui SDL3 ffmpeg)
+if(TARGET SDL3-static)
+    target_compile_definitions(SDL3-static PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_DEPRECATE)
+endif()
 file(GLOB XEX_FFMPEG_DLLS ${ffmpeg_SOURCE_DIR}/bin/avcodec-*.dll ${ffmpeg_SOURCE_DIR}/bin/avutil-*.dll)
 
 # What the game needs to build its code on the player's PC (runtime/app/game_code.cpp), beside the executables: the
