@@ -200,6 +200,13 @@ void Step(Regs& s, const Insn& i) {
                 return;
             }
             break;
+        case Op::ori:
+        case Op::oris:
+            if (!i.Uimm()) {
+                s.r[i.Ra()] = s.r[i.Rt()];  // a move, or the no-op some compilers put between the load and the add
+                return;
+            }
+            break;
         case Op::rlwinm: {
             // a left shift: the mask clears the bits rotated in, or the value is too small to have any
             const Value& v = s.r[i.Rt()];
