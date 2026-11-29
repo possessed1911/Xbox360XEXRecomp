@@ -21,14 +21,18 @@
 #include "app/app.h"
 #include "audio/xaudio2.h"
 #include "core/log.h"
+#include "gpu/backend.h"
 
 namespace app {
 
 namespace {
 
 const char* kModes[] = {"fullscreen", "borderless", "windowed"};
+const char* kRenderers[] = {"d3d11", "d3d12", "vulkan"};  // by Renderer
 
 std::filesystem::path File() { return ExeDir() / kGame.settings; }
+
+bool OnWine() { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr; }
 
 // "keyboard", "controllerN", both joined by '+', or "none"
 std::string PortName(const Port& p) {
@@ -95,6 +99,11 @@ Settings& Get() {
     return s;
 }
 
+Renderer DefaultRenderer() {
+    if (OnWine() && gpu::Supported(Renderer::Vulkan)) return Renderer::Vulkan;
+    return gpu::Supported(Renderer::D3D12) ? Renderer::D3D12 : Renderer::D3D11;
+}
+
 void Load() {
     Settings& s = Get();
     toml::table t;
@@ -114,6 +123,9 @@ void Load() {
     s.hdr = t["hdr"].value_or(s.hdr);
     s.hdr_peak_nits = std::clamp(t["hdr_peak_nits"].value_or(s.hdr_peak_nits), 300u, 4000u);
     s.hdr_paper_white = std::clamp(t["hdr_paper_white"].value_or(s.hdr_paper_white), 80u, 500u);
+    std::string renderer = t["renderer"].value_or(std::string(kRenderers[uint32_t(s.renderer)]));
+    for (uint32_t i = 0; i < 3; i++)
+        if (renderer == kRenderers[i]) s.renderer = Renderer(i);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
     s.async_shaders = t["async_shaders"].value_or(s.async_shaders);
@@ -151,6 +163,7 @@ toml::table Table() {
                   {"hdr", s.hdr},
                   {"hdr_peak_nits", int64_t(s.hdr_peak_nits)},
                   {"hdr_paper_white", int64_t(s.hdr_paper_white)},
+                  {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
                   {"async_shaders", s.async_shaders},

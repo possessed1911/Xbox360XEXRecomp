@@ -15,6 +15,7 @@ Settings& Get() {
     static Settings s;
     return s;
 }
+Renderer DefaultRenderer() { return Renderer::D3D12; }
 void Load() {}
 void Save() {}
 void ApplyDisplay() {}

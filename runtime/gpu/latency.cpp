@@ -11,8 +11,6 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <d3d12.h>
-#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -38,6 +36,7 @@ constexpr Ms kMaxWait{50.0};
 constexpr Ms kStaleStart{100.0};     // no frame followed it, as on a loading screen
 
 struct Frame {
+    std::shared_ptr<FrameFence> fence;  // the renderer's that drew it, let go once it is done
     uint64_t value = 0;
     Clock::time_point first;  // its first commands went
     Clock::time_point done;
@@ -48,7 +47,6 @@ struct Tracker {
     std::mutex lock;
     std::condition_variable submitted;
     std::condition_variable finished;
-    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
     Frame frames[kTracked];
     uint64_t sent = 0;
     uint64_t done = 0;
@@ -70,17 +68,15 @@ double Smooth(double average, double sample) {
 
 void WaitForFrames() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     std::unique_lock lock(g.lock);
     for (;;) {
         g.submitted.wait(lock, [] { return g.done < g.sent; });
         Frame& f = g.frames[g.done % kTracked];
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence = g.fence;
+        std::shared_ptr<FrameFence> fence = std::move(f.fence);
         uint64_t value = f.value;
         lock.unlock();
-        if (fence->GetCompletedValue() < value && SUCCEEDED(fence->SetEventOnCompletion(value, event))) {
-            WaitForSingleObject(event, INFINITE);
-        }
+        fence->Wait(value);
+        fence.reset();
         Clock::time_point now = Clock::now();
         lock.lock();
         Clock::time_point began = f.first;
@@ -131,15 +127,15 @@ void Executed() {
     g.first = Clock::now();
 }
 
-void Submitted(ID3D12Fence* fence, uint64_t value) {
+void Submitted(const std::shared_ptr<FrameFence>& fence, uint64_t value) {
     if (!g.on) return;
     static std::once_flag started;
     std::call_once(started, [] { std::thread(WaitForFrames).detach(); });
     Clock::time_point now = Clock::now();
     std::lock_guard lock(g.lock);
     if (g.sent - g.done >= kTracked) return;
-    if (g.fence.Get() != fence) g.fence = fence;
     Frame& f = g.frames[g.sent % kTracked];
+    f.fence = fence;
     f.value = value;
     f.first = g.executed ? g.first : now;
     g.executed = false;

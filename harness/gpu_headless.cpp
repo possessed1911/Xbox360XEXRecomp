@@ -1,29 +1,17 @@
 // the renderer without a GPU: shaders are translated, frames counted
 #include <memory>
-#include <vector>
 
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "harness.h"
+#include "kernel/kernel.h"
 
 namespace gpu {
-
-struct Shader {
-    ShaderInfo info;
-};
-
 namespace {
 
 class HeadlessBackend final : public Backend {
 public:
     bool Init(uint32_t, uint32_t) override { return true; }
-    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) override {
-        auto s = std::make_unique<Shader>();
-        TranslateShader(stage, code, dwords, ShaderOptions{}, s->info);
-        shaders_.push_back(std::move(s));
-        return shaders_.back().get();
-    }
-    const ShaderInfo& Info(const Shader* s) const override { return s->info; }
     void Draw(const State&, const DrawArgs&) override {}
     void Clear(const State&, uint32_t, const float*, float, uint32_t, const Rect*) override {}
     void Resolve(const State&, const ResolveArgs&) override {}
@@ -36,13 +24,19 @@ public:
         samples = 0;
         return true;
     }
-
-private:
-    std::vector<std::unique_ptr<Shader>> shaders_;
 };
 
 }  // namespace
 
 std::unique_ptr<Backend> CreateBackend() { return std::make_unique<HeadlessBackend>(); }
+app::Renderer Renderer(app::Renderer setting) { return setting; }
+bool Supported(app::Renderer) { return true; }
+void LogSupport() {}
+std::unique_ptr<Backend> CreateRenderer(app::Renderer) { return CreateBackend(); }
+
+void NoRenderer() {
+    LOGE("harness: no renderer");
+    kernel::Shutdown(1);
+}
 
 }  // namespace gpu

@@ -9,6 +9,11 @@
 namespace gpu {
 
 enum class ShaderStage : uint8_t { Vertex, Pixel };
+// what a renderer's compiler makes of the HLSL: DXIL for Direct3D 12, DXBC for Direct3D 11, SPIR-V for Vulkan
+enum class ShaderTarget : uint8_t { Dxil, Dxbc, Spirv };
+constexpr size_t kShaderTargets = 3;
+constexpr uint32_t kDxbcSamplers = 16;  // Direct3D 11's sampler slots per stage
+constexpr uint32_t kDxbcVertexSlot = 32;  // DXBC: the vertex bytes' texture slot, past every texture
 
 // the instruction's own filters, else the fetch constant's
 inline constexpr uint8_t kFilterFromFetch = 3;
@@ -42,6 +47,8 @@ struct ShaderInfo {
     uint32_t unknown = 0;    // instructions not understood, translated as zero
     uint64_t constants[2] = {};  // a bit per two float constants read, all when read relative
     uint64_t fetch_blocks = 0;  // a bit per 32-byte block covering each texture fetch constant in textures
+    // DXBC: each texture's sampler slot, textures of one fetch constant sharing one past kDxbcSamplers
+    std::vector<uint8_t> sampler_slots;
 };
 
 struct ShaderOptions {
@@ -89,8 +96,10 @@ struct ShaderHooks {
 };
 inline const ShaderHooks* g_shader_hooks = nullptr;
 
+// DXBC also reads b4, a uint4 per four textures: each texture's swizzle, 3 bits per component as the fetch
+// constant numbers them, which Direct3D 11's views can't apply
 std::string TranslateShader(ShaderStage stage, const uint32_t* code, size_t dwords, const ShaderOptions& opt,
-                            ShaderInfo& info);
+                            ShaderInfo& info, ShaderTarget target = ShaderTarget::Dxil);
 
 // what a pixel shader's first instruction fetches its first texture at: an interpolator and two of its components, reg
 // -1 when that instruction is no such fetch. A ray tracer runs a draw's alpha test on that texture alone

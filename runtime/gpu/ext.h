@@ -90,6 +90,8 @@ public:
     virtual void EndDraw() {}
     // targets bound for a draw; true binds them again
     virtual bool Bound(Context&, const State&, Target* /*rt*/, Target* /*ds*/) { return false; }
+    // true when the extension requires Direct3D 12 (false allows D3D11 fallback / live swap without extension hooks)
+    virtual bool RequiresD3D12() const { return true; }
     // true when draw-time hooks (BeginDraw/EndDraw/Sampled/Constants/Bound) are safe to run on DrawBatch worker lanes
     virtual bool SupportsDrawBatch() const { return false; }
     // false when Sample never picks a copy by pass: lets the renderer cache descriptor tables across draws

@@ -5,12 +5,17 @@
 #include <string>
 #include <vector>
 
-// HLSL to DXIL through dxcompiler.dll and dxil.dll beside the exe, each result kept in cache\shaders.bin
+#include "gpu/shaders.h"
+
+// HLSL to DXIL through dxcompiler.dll and dxil.dll beside the exe, or to DXBC through Windows' d3dcompiler_47.dll;
+// each target's results kept in a file of its own under cache
 namespace gpu {
 
-bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxil);
-// the cached DXIL only: false when the compiler is needed
-bool FindHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxil);
+bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code,
+                 ShaderTarget target = ShaderTarget::Dxil);
+// the cached code only: false when the compiler is needed
+bool FindHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code,
+              ShaderTarget target = ShaderTarget::Dxil);
 
 // a translation's place in cache\shaders.bin, so its DXIL is found again without the HLSL
 struct HlslKey {
@@ -18,7 +23,7 @@ struct HlslKey {
     uint64_t check = 0;
 };
 HlslKey KeyHlsl(const std::string& hlsl, const wchar_t* profile);
-bool FindDxil(const HlslKey& k, std::vector<uint8_t>& dxil);
+bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target = ShaderTarget::Dxil);
 
 // runs job on a shader build thread
 void Post(std::function<void()> job);

@@ -9,6 +9,7 @@
 #include <windows.h>
 // IUnknown and IStream, which a lean windows.h leaves out
 #include <objidl.h>
+#include <d3dcompiler.h>
 #include <dxcapi.h>
 #include <wrl/client.h>
 
@@ -33,11 +34,13 @@ using Microsoft::WRL::ComPtr;
 // raise when the translator's output changes for the same microcode
 constexpr uint64_t kCacheVersion = 2;
 constexpr uint64_t kCheckSeed = 0x5EC0D0C4EC4ull;  // the second source hash, so a key collision is a miss
-constexpr uint32_t kShaderMagic = 0x4C495844;      // 'DXIL'
+// by ShaderTarget: 'DXIL', 'DXBC', 'SPRV'
+constexpr uint32_t kShaderMagic[kShaderTargets] = {0x4C495844, 0x43425844, 0x56525053};
+const wchar_t* const kShaderFiles[kShaderTargets] = {L"shaders.bin", L"shaders_dxbc.bin", L"shaders_spirv.bin"};
 constexpr uint64_t kMaxShaderFile = 2ull << 30;  // a bigger file is started over, a whole ReadFile stays under 4 GB
 
-// cache\shaders.bin: the header, then a Record and its DXIL per shader as it is compiled, by every process sharing
-// the folder; a cut off tail is dropped at the next start
+// cache\shaders.bin (shaders_dxbc.bin, shaders_spirv.bin): the header, then a Record and its code per shader as it is
+// compiled, by every process sharing the folder; a cut off tail is dropped at the next start
 struct FileHeader {
     uint32_t magic;
     uint32_t version;
@@ -60,6 +63,7 @@ struct Shaders {
     std::vector<uint8_t> data;  // the file's records, then those added this run
     std::unordered_map<uint64_t, Entry> index;
     HANDLE file = INVALID_HANDLE_VALUE;
+    ShaderTarget target = ShaderTarget::Dxil;
 };
 
 struct Pool {
@@ -70,9 +74,16 @@ struct Pool {
 };
 
 // never freed: build threads may still run at exit
-Shaders& S() {
-    static Shaders* s = new Shaders;
-    return *s;
+Shaders& S(ShaderTarget target) {
+    static Shaders* s[kShaderTargets] = {};
+    static std::once_flag made;
+    std::call_once(made, [] {
+        for (size_t i = 0; i < kShaderTargets; i++) {
+            s[i] = new Shaders;
+            s[i]->target = ShaderTarget(i);
+        }
+    });
+    return *s[size_t(target)];
 }
 Pool& P() {
     static Pool* p = new Pool;
@@ -121,6 +132,23 @@ bool Compile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_
     return true;
 }
 
+// FXC at shader model 5; IEEE strict as DXC's -Gis
+bool CompileFxc(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxbc) {
+    char target[16] = {};
+    for (size_t i = 0; i + 1 < std::size(target) && profile[i]; i++) target[i] = char(profile[i]);
+    UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
+    ComPtr<ID3DBlob> obj;
+    ComPtr<ID3DBlob> err;
+    HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr, "main", target, flags, 0, &obj, &err);
+    if (FAILED(hr) || !obj) {
+        LOGE("shader compile failed: %s", err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+        return false;
+    }
+    auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
+    dxbc.assign(p, p + obj->GetBufferSize());
+    return true;
+}
+
 uint64_t KeyOf(const std::string& hlsl, const wchar_t* profile) {
     uint64_t key = Hash64(hlsl.data(), hlsl.size(), kCacheVersion);
     return Hash64(profile, wcslen(profile) * sizeof(wchar_t), key);
@@ -146,7 +174,7 @@ void Append(HANDLE h, const void* p, size_t n) {
 
 // the good records of s.data indexed; where they end, 0 without a valid header
 size_t Index(Shaders& s) {
-    FileHeader want{kShaderMagic, uint32_t(kCacheVersion)};
+    FileHeader want{kShaderMagic[size_t(s.target)], uint32_t(kCacheVersion)};
     if (s.data.size() < sizeof(want) || std::memcmp(s.data.data(), &want, sizeof(want)) != 0) return 0;
     size_t good = sizeof(want);
     while (s.data.size() - good >= sizeof(Record)) {
@@ -163,7 +191,7 @@ size_t Index(Shaders& s) {
 // under s.lock, at the first look
 void Open(Shaders& s) {
     s.opened = true;
-    std::filesystem::path path = app::ExeDir() / "cache" / "shaders.bin";
+    std::filesystem::path path = app::ExeDir() / "cache" / kShaderFiles[size_t(s.target)];
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     s.file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -182,15 +210,15 @@ void Open(Shaders& s) {
     }
     if (!good) {
         s.index.clear();
-        FileHeader fh{kShaderMagic, uint32_t(kCacheVersion)};
+        FileHeader fh{kShaderMagic[size_t(s.target)], uint32_t(kCacheVersion)};
         Append(s.file, &fh, sizeof(fh));
     }
-    LOGR("shader cache: %zu shaders, %.1f MB", s.index.size(), good / 1048576.0);
+    LOGR("shader cache %ls: %zu shaders, %.1f MB", kShaderFiles[size_t(s.target)], s.index.size(), good / 1048576.0);
 }
 
-void Add(uint64_t key, uint64_t check, const std::vector<uint8_t>& dxil) {
+void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<uint8_t>& dxil) {
     Record r{key, check, uint32_t(dxil.size()), uint32_t(Hash64(dxil.data(), dxil.size()))};
-    Shaders& s = S();
+    Shaders& s = S(target);
     std::lock_guard lock(s.lock);
     size_t at = s.data.size();
     s.data.resize(at + sizeof(r) + r.size);
@@ -238,25 +266,26 @@ uint64_t Hash64(const void* data, size_t n, uint64_t seed) {
 
 HlslKey KeyHlsl(const std::string& hlsl, const wchar_t* profile) { return {KeyOf(hlsl, profile), CheckOf(hlsl)}; }
 
-bool FindHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxil) {
-    return FindDxil(KeyHlsl(hlsl, profile), dxil);
+bool FindHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
+    return FindDxil(KeyHlsl(hlsl, profile), code, target);
 }
 
-bool FindDxil(const HlslKey& k, std::vector<uint8_t>& dxil) {
-    Shaders& s = S();
+bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target) {
+    Shaders& s = S(target);
     std::lock_guard lock(s.lock);
     if (!s.opened) Open(s);
     auto it = s.index.find(k.key);
     if (it == s.index.end() || it->second.check != k.check) return false;
     const uint8_t* p = s.data.data() + it->second.offset;
-    dxil.assign(p, p + it->second.size);
+    code.assign(p, p + it->second.size);
     return true;
 }
 
-bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxil) {
-    if (FindHlsl(hlsl, profile, dxil)) return true;
-    if (!Compile(hlsl, profile, dxil)) return false;
-    Add(KeyOf(hlsl, profile), CheckOf(hlsl), dxil);
+bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
+    if (FindHlsl(hlsl, profile, code, target)) return true;
+    bool made = target == ShaderTarget::Dxbc ? CompileFxc(hlsl, profile, code) : Compile(hlsl, profile, code);
+    if (!made) return false;
+    Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
     return true;
 }
 

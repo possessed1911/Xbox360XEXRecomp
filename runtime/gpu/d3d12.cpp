@@ -37,6 +37,7 @@
 #include "kernel/memory.h"
 
 namespace gpu {
+namespace {
 
 // a translation of the title's microcode for one set of options
 struct Variant {
@@ -46,19 +47,31 @@ struct Variant {
     std::atomic<bool> building{false};  // compiling on a build thread; dxil and key are read once it is done
 };
 
-struct Shader {
-    ShaderStage stage;
-    std::vector<uint32_t> code;
-    uint64_t hash = 0;  // of code
-    ShaderInfo info;  // default options: what the title's Direct3D links and fetches by
+// the variants this renderer built for a shader
+struct DxilShader final : ShaderHost {
     std::unordered_map<uint64_t, std::unique_ptr<Variant>> variants;
 };
 
-const ShaderInfo* GetShaderInfo(const Shader* s) { return s ? &s->info : nullptr; }
-
-namespace {
+DxilShader& Host(const Shader* s) { return static_cast<DxilShader&>(*s->host[size_t(ShaderTarget::Dxil)]); }
 
 using Microsoft::WRL::ComPtr;
+
+// what anti latency waits on: the frame fence
+class FenceWaiter final : public latency::FrameFence {
+public:
+    explicit FenceWaiter(ComPtr<ID3D12Fence> fence)
+        : fence_(std::move(fence)), event_(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+    ~FenceWaiter() override { CloseHandle(event_); }
+    void Wait(uint64_t value) override {
+        if (fence_->GetCompletedValue() < value && SUCCEEDED(fence_->SetEventOnCompletion(value, event_))) {
+            WaitForSingleObject(event_, INFINITE);
+        }
+    }
+
+private:
+    ComPtr<ID3D12Fence> fence_;
+    HANDLE event_;
+};
 
 constexpr int kFrames = 3;  // frames in flight, one more queued than the GPU runs
 constexpr uint64_t kUploadSize = 96ull << 20;  // per frame, more chunks while a frame needs them
@@ -795,8 +808,7 @@ class D3D12Backend final : public Backend, public Context {
 public:
     ~D3D12Backend() override;
     bool Init(uint32_t width, uint32_t height) override;
-    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) override;
-    const ShaderInfo& Info(const Shader* s) const override { return s->info; }
+    void Adopt(Shader& s, const std::string& hlsl) override;
     void Draw(const State& s, const DrawArgs& a) override;
     void DrawBatch(size_t count, const DrawSource& get) override;
     size_t DrawBatchLanes(size_t count) const override;
@@ -810,6 +822,7 @@ public:
     void BeginQuery(uint32_t query) override;
     void EndQuery(uint32_t query) override;
     bool QueryResult(uint32_t query, uint32_t& samples) override;
+    bool Lost() override { return lost_.load(std::memory_order_relaxed); }
 
     // Context
     ID3D12Device* Device() override { return dev_.Get(); }
@@ -993,7 +1006,11 @@ private:
     std::vector<uint32_t> free_rtv_, free_dsv_;
     ComPtr<ID3D12RootSignature> root_;
     ComPtr<ID3D12Fence> fence_;
+    std::shared_ptr<latency::FrameFence> latency_fence_;
     HANDLE event_ = nullptr;
+    bool started_ = false;  // Init went through
+    bool present_failed_ = false;  // logged once
+    std::atomic<bool> lost_{false};
     uint64_t fence_value_ = 0;
     Frame frames_[kFrames];
     uint64_t frame_ = 0;
@@ -1039,7 +1056,6 @@ private:
     std::unordered_multimap<uint64_t, Resolved> spare_resolved_;  // earlier formats or sizes of a key
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pass_pipelines_;
-    std::vector<std::unique_ptr<Shader>> shaders_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> pipelines_;
     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> resolve_pipelines_;
     std::unordered_map<uint64_t, uint32_t> sampler_sets_;
@@ -1218,9 +1234,10 @@ private:
 };
 
 D3D12Backend::~D3D12Backend() {
-    if (!dev_) return;
-    Submit(true);
-    ImGui_ImplDX12_Shutdown();
+    if (started_) {
+        Submit(true);
+        ImGui_ImplDX12_Shutdown();
+    }
     if (event_) CloseHandle(event_);
 }
 
@@ -1251,6 +1268,7 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     }
     Begin();
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
+    started_ = true;
     return true;
 }
 
@@ -1528,6 +1546,7 @@ void D3D12Backend::CreateFrames() {
         dev_->CreateShaderResourceView(ring.list[0].res.Get(), &raw, CopyView(kPsTextures + i));
     }
     dev_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+    latency_fence_ = std::make_shared<FenceWaiter>(fence_);
     event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     dev_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, frames_[0].alloc.Get(), nullptr, IID_PPV_ARGS(&L().cl));
     for (size_t l = 1; l < lanes_.size(); l++) {
@@ -1979,22 +1998,10 @@ void D3D12Backend::ApplySpanClear(Target& t) {
 
 // Shaders and pipelines
 
-Shader* D3D12Backend::CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) {
-    auto s = std::make_unique<Shader>();
-    s->stage = stage;
-    s->code.assign(code, code + dwords);
-    s->hash = Hash64(code, dwords * 4);
-    TranslateShader(stage, code, dwords, ShaderOptions{}, s->info);
-    uint64_t fetch_blocks = 0;
-    for (const TextureBinding& t : s->info.textures) {
-        uint32_t first = t.fetch * 24;
-        for (uint32_t b = first / 32; b <= (first + 23) / 32; b++) fetch_blocks |= 1ull << b;
-    }
-    s->info.fetch_blocks = fetch_blocks;
-    if (s->info.unknown) LOGR("shader: %u instructions not understood", s->info.unknown);
-    if (s->info.memexport) LOGR("shader: memory export left out");
-    shaders_.push_back(std::move(s));
-    return shaders_.back().get();
+// a shader drawn again after a renderer swap keeps the variants built before it
+void D3D12Backend::Adopt(Shader& s, const std::string&) {
+    auto& host = s.host[size_t(ShaderTarget::Dxil)];
+    if (!host) host = std::make_unique<DxilShader>();
 }
 
 Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
@@ -2008,8 +2015,9 @@ Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
         } else {
             {
                 std::shared_lock lock(shared_lock_);
-                auto it = s->variants.find(key);
-                if (it != s->variants.end()) found = it->second.get();
+                auto& variants = Host(s).variants;
+                auto it = variants.find(key);
+                if (it != variants.end()) found = it->second.get();
             }
             if (!found) {
                 std::unique_lock lock(shared_lock_);
@@ -2038,7 +2046,7 @@ void BuildVariant(Variant& v, const std::string& hlsl, const wchar_t* profile) {
 
 Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
     uint64_t key = Hash64(&opt, sizeof(opt), s->hash);
-    auto& v = s->variants[key];
+    auto& v = Host(s).variants[key];
     if (v) return v.get();
     v = std::make_unique<Variant>();
     std::string hlsl = TranslateShader(s->stage, s->code.data(), s->code.size(), opt, v->info);
@@ -4290,11 +4298,11 @@ void D3D12Backend::ShowFrame(const xenos::TextureFetch& t) {
         ScopedTimer flip_timer(g_perf.flip_ns, PerfActive());
         hr = swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
     }
-    static bool lost = false;
-    if (FAILED(hr) && !std::exchange(lost, true)) {
+    if (FAILED(hr) && !std::exchange(present_failed_, true)) {
         uint32_t why = uint32_t(dev_->GetDeviceRemovedReason());
         LOGE("D3D12: present failed %08X, device removed for %08X", uint32_t(hr), why);
     }
+    if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) lost_ = true;
 }
 
 void D3D12Backend::Present(const uint32_t front[6]) {
@@ -4314,7 +4322,7 @@ void D3D12Backend::Present(const uint32_t front[6]) {
         ScopedTimer show_timer(g_perf.present_ns, perf);
         ShowFrame(t);
     }
-    latency::Submitted(fence_.Get(), CurrentFrame().fence);
+    latency::Submitted(latency_fence_, CurrentFrame().fence);
 
     for (const auto& lane : lanes_) {
         g_perf.draws += lane->perf.draws;

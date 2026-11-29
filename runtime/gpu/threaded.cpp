@@ -1,7 +1,8 @@
 // The title's thread records what it draws and a render thread runs it on the renderer, one frame in flight as the
 // console's back buffer allows. A draw's indices and vertices are read when it runs where fences keep them, copied when
 // the title waits on a fence before then, else copied as recorded since the title may rewrite them at once; its
-// registers and constants travel as the blocks that changed; textures are read when drawn.
+// registers and constants travel as the blocks that changed; textures are read when drawn. The renderer is swapped
+// at a present with nothing left to run, when the setting names another or the GPU was lost.
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -21,7 +23,9 @@
 
 #include <immintrin.h>
 
+#include "app/app.h"
 #include "core/diag.h"
+#include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/xenos_format.h"
 #include "kernel/kernel.h"
@@ -39,6 +43,9 @@ constexpr size_t kLoopBytes = 32 * 4;
 constexpr size_t kFetchBytes = 32 * 6 * 4;
 
 constexpr uint64_t kNotEnded = UINT64_MAX;
+// a renderer leaving answers its queries within this, and counts the rest as all seen
+constexpr std::chrono::seconds kAnswerWait{1};
+constexpr uint32_t kAllSeen = 1u << 24;  // more samples than any title target holds
 
 // a State's banks in one place: regs, then the four from guest memory; they travel as the blocks that changed
 enum : uint32_t { kRegs, kConsts, kBools, kLoops, kFetch, kBankCount };
@@ -327,7 +334,7 @@ void PassFence(uint32_t* where, uint32_t value) {
 
 class ThreadedBackend final : public Backend {
 public:
-    explicit ThreadedBackend(std::unique_ptr<Backend> inner) : inner_(std::move(inner)) {
+    explicit ThreadedBackend(app::Renderer renderer) : renderer_(renderer) {
         std::fill(std::begin(answered_), std::end(answered_), kNotEnded);
         std::fill(std::begin(polled_), std::end(polled_), kNotEnded);
     }
@@ -341,17 +348,17 @@ public:
     }
 
     bool Init(uint32_t width, uint32_t height) override {
-        if (!inner_->Init(width, height)) return false;
+        width_ = width;
+        height_ = height;
+        LogSupport();
+        if (!Start(renderer_) && !StartOther(renderer_)) return false;
         thread_ = std::thread([this] {
             kernel::UseHostCores();
             Run();
         });
         return true;
     }
-    Shader* CreateShader(ShaderStage stage, const uint32_t* code, size_t dwords) override {
-        return inner_->CreateShader(stage, code, dwords);
-    }
-    const ShaderInfo& Info(const Shader* s) const override { return inner_->Info(s); }
+    void Adopt(Shader& s, const std::string& hlsl) override { inner_->Adopt(s, hlsl); }
 
     void Draw(const State& s, const DrawArgs& a) override {
         if (!s.vs) return;
@@ -395,22 +402,33 @@ public:
         std::unique_ptr<Command> c = New(Op::Present);
         std::memcpy(c->front, front, sizeof(c->front));
         Push(std::move(c));
-        std::unique_lock lock(queue_lock_);
-        queued_presents_++;
-        if (PerfActive()) {
-            auto t0 = std::chrono::steady_clock::now();
-            presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
-            auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
-                          .count();
-            g_perf_title_wait_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
-        } else {
-            presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+        {
+            std::unique_lock lock(queue_lock_);
+            queued_presents_++;
+            if (PerfActive()) {
+                auto t0 = std::chrono::steady_clock::now();
+                presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+                auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
+                              .count();
+                g_perf_title_wait_ns.fetch_add(uint64_t(dt), std::memory_order_relaxed);
+            } else {
+                presented_.wait(lock, [&] { return presents_ + 1 >= queued_presents_; });
+            }
+        }
+        if (inner_->Lost()) {
+            Recover();
+        } else if (Renderer(app::Get().renderer) != renderer_) {
+            Swap();
         }
     }
     void BeginQuery(uint32_t query) override {
         {
             std::lock_guard lock(queue_lock_);
-            ended_[query % kQuerySlots] = kNotEnded;
+            uint32_t slot = query % kQuerySlots;
+            ended_[slot] = kNotEnded;
+            open_[slot] = true;
+            queries_[slot] = query;
+            carried_[slot] = 0;
         }
         std::unique_ptr<Command> c = New(Op::BeginQuery);
         c->query = query;
@@ -422,6 +440,7 @@ public:
         uint64_t seq = Push(std::move(c));
         std::lock_guard lock(queue_lock_);
         ended_[query % kQuerySlots] = seq;
+        open_[query % kQuerySlots] = false;
     }
     // pending until the render thread answered a poll of the ended query, which the title queues and never waits on
     bool QueryResult(uint32_t query, uint32_t& samples) override {
@@ -472,7 +491,7 @@ public:
             if (!signal_where_) return;
             uint64_t job = 0;
             for (std::unique_ptr<Command>& c : queue_) {
-                if (c->op == Op::Draw && c->draw.fenced) Detach(*c, inner_->Info(c->state.vs).fetch_anywhere);
+                if (c->op == Op::Draw && c->draw.fenced) Detach(*c, c->state.vs->info.fetch_anywhere);
                 if (c->op == Op::Job) job = c->seq;
             }
             where = signal_where_;
@@ -499,6 +518,94 @@ public:
     }
 
 private:
+    // inner_ made and started, given every shader and the open queries; on the title's thread with the render thread
+    // idle
+    bool Start(app::Renderer r) {
+        inner_ = CreateRenderer(r);
+        if (!inner_ || !inner_->Init(width_, height_)) {
+            LOGE("Renderer: %s could not be started", app::RendererName(r));
+            inner_.reset();
+            return false;
+        }
+        renderer_ = r;
+        LOGR("Renderer: %s", app::RendererName(r));
+        ForEachShader([&](Shader& s, const std::string& hlsl) { inner_->Adopt(s, hlsl); });
+        std::lock_guard lock(queue_lock_);
+        for (uint32_t slot = 0; slot < kQuerySlots; slot++)
+            if (open_[slot]) inner_->BeginQuery(queries_[slot]);
+        return true;
+    }
+
+    // the first renderer in order that starts, skip aside, and none an extension rules out; the settings keep it
+    bool StartOther(app::Renderer skip) {
+        for (app::Renderer r : {app::Renderer::D3D12, app::Renderer::D3D11, app::Renderer::Vulkan}) {
+            if (r == skip || Renderer(r) != r || !Start(r)) continue;
+            LOGR("Renderer: %s in place of %s", app::RendererName(r), app::RendererName(skip));
+            app::Get().renderer = r;
+            app::Save();
+            return true;
+        }
+        return false;
+    }
+
+    // every command run and every query the title may poll answered, then the renderer gone; the title's other
+    // threads stay out, as d3d9 holds its lock through Present
+    void Stop() {
+        std::promise<void> ran;
+        Run([&ran](Backend&, uint64_t) { ran.set_value(); });
+        ran.get_future().wait();
+        AnswerQueries();
+        inner_.reset();
+    }
+
+    // the leaving renderer answers each ended query not answered yet and counts what each open one saw so far; one it
+    // can't answer in time counts as all seen
+    void AnswerQueries() {
+        auto until = std::chrono::steady_clock::now() + kAnswerWait;
+        std::lock_guard lock(queue_lock_);
+        for (uint32_t slot = 0; slot < kQuerySlots; slot++) {
+            bool ended = ended_[slot] && ended_[slot] != kNotEnded && answered_[slot] != ended_[slot];
+            if (!open_[slot] && !ended) continue;
+            if (open_[slot]) inner_->EndQuery(queries_[slot]);
+            uint32_t samples = 0;
+            bool done = inner_->QueryResult(queries_[slot], samples);
+            while (!done && std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+                done = inner_->QueryResult(queries_[slot], samples);
+            }
+            if (!done) samples = kAllSeen;
+            if (open_[slot]) {
+                carried_[slot] = samples;
+                continue;
+            }
+            answered_[slot] = ended_[slot];
+            answers_[slot] = samples + carried_[slot];
+            polled_[slot] = kNotEnded;
+        }
+    }
+
+    void Swap() {
+        app::Renderer want = Renderer(app::Get().renderer);
+        app::Renderer was = renderer_;
+        LOGR("Renderer: %s to %s", app::RendererName(was), app::RendererName(want));
+        Stop();
+        if (Start(want)) return;
+        app::Get().renderer = was;
+        if (Start(was)) {
+            app::Save();
+        } else if (!StartOther(was)) {
+            NoRenderer();
+        }
+    }
+
+    // the same renderer again only when none of the others starts
+    void Recover() {
+        app::Renderer lost = renderer_;
+        LOGE("Renderer: %s lost the GPU", app::RendererName(lost));
+        Stop();
+        if (!StartOther(lost) && !Start(lost)) NoRenderer();
+    }
+
     // spare_ refills with every command the render thread finished, in one lock
     std::unique_ptr<Command> New(Op op) {
         if (spare_.empty()) {
@@ -652,7 +759,7 @@ private:
         polled_[slot] = kNotEnded;
         if (!done) return;
         answered_[slot] = c.ended;
-        answers_[slot] = samples;
+        answers_[slot] = samples + carried_[slot];
     }
 
     // one lock per batch: the last one finished, the next one taken
@@ -734,6 +841,9 @@ private:
     };
 
     std::unique_ptr<Backend> inner_;
+    app::Renderer renderer_;  // inner_'s
+    uint32_t width_ = 0;      // the title's back buffer, for a renderer started later
+    uint32_t height_ = 0;
     Banks recorded_banks_;  // as the title last recorded them
     Banks ran_banks_;       // as the render thread last ran them, for state_
     State state_;           // the command running
@@ -752,6 +862,9 @@ private:
     uint64_t answered_[kQuerySlots];    // the EndQuery each answer is for
     uint32_t answers_[kQuerySlots] = {};
     uint64_t polled_[kQuerySlots];  // the EndQuery a queued poll asks about
+    bool open_[kQuerySlots] = {};       // begun, not ended
+    uint32_t queries_[kQuerySlots] = {};  // the title's number, by slot
+    uint32_t carried_[kQuerySlots] = {};  // samples a renderer swapped out counted before the query ended
     std::atomic<uint64_t> ran_{0};
     std::atomic<uint64_t> fences_{0};  // passed, by either thread
     uint64_t queued_presents_ = 0;
@@ -766,8 +879,8 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Backend> Threaded(std::unique_ptr<Backend> inner) {
-    return std::make_unique<ThreadedBackend>(std::move(inner));
+std::unique_ptr<Backend> Threaded(app::Renderer renderer) {
+    return std::make_unique<ThreadedBackend>(Renderer(renderer));
 }
 
 }  // namespace gpu

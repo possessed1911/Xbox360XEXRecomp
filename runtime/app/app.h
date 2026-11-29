@@ -14,6 +14,12 @@ struct Pad;
 namespace app {
 
 enum class DisplayMode : uint32_t { Fullscreen, Borderless, Windowed };
+enum class Renderer : uint32_t { D3D11, D3D12, Vulkan };
+inline const char* RendererName(Renderer r) {
+    if (r == Renderer::D3D11) return "Direct3D 11";
+    return r == Renderer::Vulkan ? "Vulkan" : "Direct3D 12";
+}
+Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it runs, else Direct3D 11
 inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh rate
 inline constexpr int kPorts = 4;
 // the console's language ids, as XGetLanguage returns them
@@ -37,6 +43,7 @@ struct Settings {
     bool hdr = true;                 // HDR10 output (R10G10B10A2 PQ BT.2020) when Windows HDR is active
     uint32_t hdr_peak_nits = 1000;   // display peak brightness in nits (300-4000)
     uint32_t hdr_paper_white = 200;  // SDR reference and UI brightness in nits (80-500)
+    Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     uint32_t aniso = 0;              // forced on every texture in place of the game's, 0 off
     uint32_t msaa = 0;               // samples of the title's multisampled targets, 0 off
     bool async_shaders = true;       // a draw whose shaders are still being built is skipped; settings file only
