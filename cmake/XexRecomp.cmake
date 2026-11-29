@@ -22,10 +22,10 @@ set(SDL_ASSERTIONS release CACHE STRING "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
 # FFmpeg's LGPL shared build for XMA (libavcodec's WMA Pro decoder): the runtime loads its DLLs, the headers match them
 FetchContent_Declare(ffmpeg
-    URL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip)
+    URL https://github.com/possessed1911/AATS-XEXRecomp/releases/download/ffmpeg_dep/ffmpeg_dep.zip
+    URL_HASH SHA256=086cf02e0f55a00f316f74e29e583360214552a95061abbe38fd7c19b08c7c74)
 FetchContent_MakeAvailable(tomlplusplus imgui SDL3 ffmpeg)
-file(GLOB XEX_FFMPEG_DLLS ${ffmpeg_SOURCE_DIR}/bin/avcodec-*.dll ${ffmpeg_SOURCE_DIR}/bin/avutil-*.dll
-    ${ffmpeg_SOURCE_DIR}/bin/swresample-*.dll)
+file(GLOB XEX_FFMPEG_DLLS ${ffmpeg_SOURCE_DIR}/bin/avcodec-*.dll ${ffmpeg_SOURCE_DIR}/bin/avutil-*.dll)
 
 # What the game needs to build its code on the player's PC (runtime/app/game_code.cpp), beside the executables: the
 # recompiler, clang and lld from the toolchain building this, the game's configs, the XDK layouts they include and the
