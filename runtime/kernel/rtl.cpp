@@ -425,7 +425,7 @@ KERNEL_EXPORT(0x3, DbgPrint) {
     return 0;
 }
 
-// exceptions: a C++ throw names its type, which is what the log needs; dispatching through .pdata comes later
+// exceptions: each frame's handler runs as the console's dispatcher runs it, up to a filter that continues execution
 
 namespace {
 
@@ -444,11 +444,116 @@ constexpr uint32_t kRecordInfo = 0x14;
     ppc_trap(ctx, uint32_t(ctx.lr), what);
 }
 
+// .pdata entry: start, then prolog words in bits 0 to 7, length in words in 8 to 29, exception bit 31; with that
+// bit the handler and its data sit in the two words before the function
+constexpr uint32_t kPdataEntry = 8;
+constexpr uint32_t kPdataLengthShift = 8;
+constexpr uint32_t kPdataLengthMask = 0x3FFFFF;
+constexpr uint32_t kPdataException = 0x80000000;
+constexpr uint32_t kHandlerWords = 8;
+// __C_specific_handler's data: a count, then {begin, end, filter or 1, target or 0 for a __finally}
+constexpr uint32_t kCSpecificHandler = 0x1A5;
+constexpr uint32_t kScopeSize = 16;
+constexpr uint32_t kFilterAlways = 1;
+constexpr int32_t kContinueExecution = -1;
+constexpr int32_t kContinueSearch = 0;
+constexpr uint32_t kNonContinuable = 0x1;
+constexpr int kMaxFrames = 64;
+
+struct Frame {
+    uint32_t pc;  // a return address, or the raise's caller for the first
+    uint32_t sp;  // its function's stack pointer, the establisher frame
+};
+
+struct Scope {
+    uint32_t begin;
+    uint32_t end;
+    uint32_t filter;
+    uint32_t target;
+};
+
+// the .pdata entry of the function holding pc, 0 for none
+uint32_t PdataEntry(uint32_t pc) {
+    const xex::Image& img = LoadedImage();
+    uint32_t lo = 0;
+    uint32_t hi = img.pdata_size / kPdataEntry;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) / 2;
+        uint32_t entry = img.pdata + mid * kPdataEntry;
+        uint32_t start = R32(entry);
+        uint32_t words = R32(entry + 4) >> kPdataLengthShift & kPdataLengthMask;
+        if (pc < start) hi = mid;
+        else if (pc >= start + words * 4) lo = mid + 1;
+        else return entry;
+    }
+    return 0;
+}
+
+bool IsCSpecificHandler(uint32_t handler) {
+    for (const xex::ImportLibrary& lib : LoadedImage().import_libraries) {
+        if (LibraryFromName(lib.name.c_str()) != Library::Kernel) continue;
+        for (const xex::Import& im : lib.imports)
+            if (im.function && im.ordinal == kCSpecificHandler && im.record == handler) return true;
+    }
+    return false;
+}
+
+bool NextFrame(Frame& f) {
+    uint32_t back = R32(f.sp);
+    if (back <= f.sp || !mem::IsCommitted(back - 8)) return false;
+    f.pc = R32(back - 8);
+    f.sp = back;
+    return true;
+}
+
+// the frame's filters in order: continue execution, or keep searching outward
+int32_t RunFilters(PPCContext& ctx, const Frame& f, uint32_t pointers) {
+    uint32_t entry = PdataEntry(f.pc);
+    if (!entry || !(R32(entry + 4) & kPdataException)) return kContinueSearch;
+    uint32_t start = R32(entry);
+    if (!IsCSpecificHandler(R32(start - kHandlerWords))) return kContinueSearch;
+    uint32_t table = R32(start - kHandlerWords + 4);
+    uint32_t call = f.pc - 4;  // the call instruction, inside its scope
+    for (uint32_t i = 0, n = R32(table); i < n; i++) {
+        uint32_t at = table + 4 + i * kScopeSize;
+        Scope s{R32(at), R32(at + 4), R32(at + 8), R32(at + 12)};
+        if (call < s.begin || call >= s.end || !s.target) continue;
+        if (s.filter == kFilterAlways) {
+            LOGE("exception handler at %08X runs its __except block, unwinding is not supported", s.target);
+            ppc_trap(ctx, s.target, "__except");
+        }
+        int32_t verdict = int32_t(CallGuest(ctx, s.filter, {pointers, f.sp}));
+        if (verdict != kContinueSearch) return verdict;
+    }
+    return kContinueSearch;
+}
+
+// EXCEPTION_POINTERS {record, context}: the context is not built, filters that read it see 0
+int32_t Dispatch(PPCContext& ctx, uint32_t rec) {
+    thread_local uint32_t pointers = mem::AllocSystem(8);
+    W32(pointers, rec);
+    W32(pointers + 4, 0);
+    Frame f{uint32_t(ctx.lr), uint32_t(ctx.r[1])};
+    for (int i = 0; i < kMaxFrames; i++) {
+        int32_t verdict = RunFilters(ctx, f, pointers);
+        if (verdict == kContinueExecution) return verdict;
+        if (verdict != kContinueSearch) {
+            LOGE("exception filter returned %d, unwinding is not supported", verdict);
+            ppc_trap(ctx, f.pc, "__except");
+        }
+        if (!NextFrame(f)) break;
+    }
+    return kContinueSearch;
+}
+
 }  // namespace
 
 KERNEL_EXPORT(0x136, RtlRaiseException) {
-    if (R32(a[0] + kRecordCode) == kCppException) LOGE("C++ throw from %08X", uint32_t(ctx.lr));
-    Unhandled(ctx, a[0], "RtlRaiseException");
+    uint32_t rec = a[0];
+    if (R32(rec + kRecordCode) == kCppException) LOGE("C++ throw from %08X", uint32_t(ctx.lr));
+    bool continuable = !(R32(rec + kRecordFlags) & kNonContinuable);
+    if (continuable && Dispatch(ctx, rec) == kContinueExecution) return 0;
+    Unhandled(ctx, rec, "RtlRaiseException");
 }
 
 KERNEL_EXPORT(0x147, RtlUnwind) {

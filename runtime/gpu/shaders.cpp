@@ -449,7 +449,7 @@ private:
 
     void EmitStraight(const std::vector<Cf>& cfs);
     void EmitDispatch(const std::vector<Cf>& cfs);
-    bool EmitBranch(const Cf& cf, uint32_t index);
+    bool EmitBranch(const Cf& cf, uint32_t index, uint32_t count);
     void EmitExec(const Cf& cf);
     void EmitAlu(const Alu& a);
     void EmitVertexFetch(const Fetch& f, uint32_t address);
@@ -910,28 +910,38 @@ void Translator::EmitStraight(const std::vector<Cf>& cfs) {
     }
 }
 
-// a jump, call or loop instruction inside the dispatch loop; true when control never falls through
-bool Translator::EmitBranch(const Cf& cf, uint32_t index) {
+// a jump, call or loop instruction inside the dispatch loop, the last of its entry point: pc set once, to the target
+// where taken and past the branch where not
+bool Translator::EmitBranch(const Cf& cf, uint32_t index, uint32_t count) {
     std::string cond = cf.OnPredicate() ? (cf.Condition() ? "p" : "!p")
                                         : F("BoolConst(%u) == %s", cf.BoolIndex(), cf.Condition() ? "true" : "false");
+    // not taken: the next entry point, or the shader's end
+    auto jump = [&](const std::string& taken, uint32_t target) {
+        if (index + 1 < count) {
+            Line(F("pc = (%s) ? %u : %u;", taken.c_str(), target, index + 1));
+        } else {
+            Line(F("if (!(%s)) return;", taken.c_str()));
+            Line(F("pc = %u;", target));
+        }
+    };
     switch (cf.Op()) {
         case kCfCondJmp:
             if (cf.Unconditional()) {
                 Line(F("pc = %u;", cf.Target()));
-                Line("break;");
                 return true;
             }
-            Line(F("if (%s) { pc = %u; break; }", cond.c_str(), cf.Target()));
-            return false;
-        case kCfCondCall:
-            Line(F("if (%s) { calls[sp & 3] = %u; sp++; pc = %u; break; }",
-                   cf.Unconditional() ? "true" : cond.c_str(), index + 1, cf.Target()));
-            return false;
+            jump(cond, cf.Target());
+            return true;
+        case kCfCondCall: {
+            std::string taken = cf.Unconditional() ? "true" : cond;
+            Line(F("if (%s) { calls[sp & 3] = %u; sp++; }", taken.c_str(), index + 1));
+            jump(taken, cf.Target());
+            return true;
+        }
         case kCfReturn:
             Line("if (sp == 0) return;");
             Line("sp--;");
             Line("pc = calls[sp & 3];");
-            Line("break;");
             return true;
         case kCfLoopStart:
             Open("");
@@ -940,24 +950,27 @@ bool Translator::EmitBranch(const Cf& cf, uint32_t index) {
             Line("loop_n[lp & 3] = lc & 255;");
             Line("lp++;");
             Line("aL = int((lc >> 8) & 255);");
-            Line(F("if ((lc & 255) == 0) { lp--; aL = loop_al[lp & 3]; pc = %u; break; }", cf.Target()));
+            Line("bool skip = (lc & 255) == 0;");
+            Line("if (skip) { lp--; aL = loop_al[lp & 3]; }");
+            jump("skip", cf.Target());
             Close();
-            return false;
+            return true;
         case kCfLoopEnd:
             Open("");
             Line("uint top = (lp - 1) & 3;");
             Line(F("aL += int(LoopConst(%u) << 8) >> 24;", cf.LoopId()));
             Line("loop_n[top]--;");
-            Line(F("if (loop_n[top] > 0) { pc = %u; break; }", cf.Target()));
-            Line("aL = loop_al[top];");
-            Line("lp--;");
+            Line("bool again = loop_n[top] > 0;");
+            Line("if (!again) { aL = loop_al[top]; lp--; }");
+            jump("again", cf.Target());
             Close();
-            return false;
+            return true;
     }
     return false;
 }
 
-// jumps, calls or loops: a case per entry point, pc picks the next
+// jumps, calls or loops: an if per entry point, pc picks the next; with only forward jumps the ifs in turn reach the
+// later ones, else a loop runs the chain again. No switch: FXC fails a write to its selector inside it
 void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
     std::vector<uint32_t> labels = {0};
     for (uint32_t i = 0; i < cfs.size(); i++) {
@@ -978,11 +991,15 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
     Line("int loop_al[4] = {0, 0, 0, 0};");
     Line("uint loop_n[4] = {0, 0, 0, 0};");
     Line("uint lp = 0;");
-    Open("[loop] for (;;)");
-    Open("switch (pc)");
+    bool looped = false;
+    for (uint32_t i = 0; i < cfs.size(); i++) {
+        bool forward = cfs[i].Op() == kCfCondJmp && cfs[i].Target() > i;
+        looped = looped || (cfs[i].Branches() && !forward);
+    }
+    if (looped) Open("[loop] for (;;)");
     for (size_t l = 0; l < labels.size(); l++) {
         uint32_t end = l + 1 < labels.size() ? labels[l + 1] : uint32_t(cfs.size());
-        Open(F("case %u:", labels[l]));
+        Open(F("%sif (pc == %u)", l && looped ? "else " : "", labels[l]));
         bool done = false;
         for (uint32_t i = labels[l]; i < end && !done; i++) {
             const Cf& cf = cfs[i];
@@ -993,14 +1010,14 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
                     done = true;
                 }
             } else if (cf.Branches()) {
-                done = EmitBranch(cf, i);
+                done = EmitBranch(cf, i, uint32_t(cfs.size()));
             }
         }
-        if (!done) Line(end < cfs.size() ? F("pc = %u; break;", end) : "return;");
+        if (!done) Line(end < cfs.size() ? F("pc = %u;", end) : "return;");
         Close();
     }
-    Line("default: return;");
-    Close();
+    if (!looped) return;
+    Line("else return;");
     Close();
 }
 
