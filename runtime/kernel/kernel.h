@@ -115,7 +115,7 @@ inline uint64_t CallGuest(PPCContext& ctx, uint32_t fn, std::initializer_list<ui
 }
 
 // the libraries a title imports from
-enum class Library : uint8_t { Kernel, Xam, Unknown };
+enum class Library : uint8_t { Kernel, Xam, Xbdm, Unknown };
 Library LibraryFromName(const char* name);
 
 using ExportFn = PPCFunc*;

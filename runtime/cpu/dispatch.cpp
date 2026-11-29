@@ -215,6 +215,7 @@ uint8_t* g_base = nullptr;
 Library LibraryFromName(const char* name) {
     if (!std::strcmp(name, "xboxkrnl.exe")) return Library::Kernel;
     if (!std::strcmp(name, "xam.xex")) return Library::Xam;
+    if (!std::strcmp(name, "xbdm.xex")) return Library::Xbdm;
     return Library::Unknown;
 }
 

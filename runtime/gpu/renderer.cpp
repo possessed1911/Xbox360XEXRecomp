@@ -16,11 +16,13 @@
 #include <iterator>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "app/app.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/ext.h"
+#include "gpu/vulkan_api.h"
 #include "kernel/kernel.h"
 
 namespace gpu {
@@ -106,7 +108,38 @@ Check CheckD3D11() {
     return c;
 }
 
-Check CheckVulkan() { return {false, "not in this build"}; }
+// what the Vulkan renderer uses (VulkanUsable), on the device it would pick
+Check CheckVulkan() {
+    Check c;
+    VkInstance instance = LoadVulkan() ? CreateVulkanInstance() : VK_NULL_HANDLE;
+    if (!instance) {
+        c.found = "no Vulkan 1.3";
+        return c;
+    }
+    uint32_t n = 0;
+    vkEnumeratePhysicalDevices(instance, &n, nullptr);
+    std::vector<VkPhysicalDevice> devices(n);
+    vkEnumeratePhysicalDevices(instance, &n, devices.data());
+    int best = -1;
+    for (VkPhysicalDevice pd : devices) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(pd, &p);
+        std::string missing;
+        bool usable = VulkanUsable(pd, missing);
+        int rank = VulkanDeviceRank(p.deviceType);
+        if ((usable && !c.ok) || (usable == c.ok && rank > best)) {
+            best = rank;
+            c.ok = usable;
+            char text[256];
+            std::snprintf(text, sizeof(text), "%s, Vulkan %u.%u%s%s", p.deviceName, VK_API_VERSION_MAJOR(p.apiVersion),
+                          VK_API_VERSION_MINOR(p.apiVersion), usable ? "" : ", lacks ", missing.c_str());
+            c.found = text;
+        }
+    }
+    if (devices.empty()) c.found = "no Vulkan device";
+    vkDestroyInstance(instance, nullptr);
+    return c;
+}
 
 // by app::Renderer
 const Check& Checked(app::Renderer r) {
@@ -139,6 +172,7 @@ std::unique_ptr<Backend> CreateRenderer(app::Renderer setting) {
     switch (Renderer(setting)) {
         case app::Renderer::D3D12: return CreateBackend();
         case app::Renderer::D3D11: return CreateD3D11Backend();
+        case app::Renderer::Vulkan: return CreateVulkanBackend();
         default: return nullptr;
     }
 }

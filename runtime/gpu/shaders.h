@@ -5,7 +5,9 @@
 
 // Xenos shader microcode to HLSL. Registers the HLSL reads: b0 the stage's float constants, b1 FlowConstants,
 // b2 DrawConstants, b3 a VertexFetchConstant per ShaderInfo::fetches, t0 and s0 up a texture and sampler per
-// ShaderInfo::textures, t0 space1 the draw's vertex bytes
+// ShaderInfo::textures, t0 space1 the draw's vertex bytes. SPIR-V moves them where Vulkan's sets hold them: the pixel
+// stage's floats to kSpirvPixelFloats and the vertex bytes to t0 space0, both in set 0, and each stage's textures and
+// samplers into set 1 (vertex) or 2 (pixel)
 namespace gpu {
 
 enum class ShaderStage : uint8_t { Vertex, Pixel };
@@ -14,6 +16,15 @@ enum class ShaderTarget : uint8_t { Dxil, Dxbc, Spirv };
 constexpr size_t kShaderTargets = 3;
 constexpr uint32_t kDxbcSamplers = 16;  // Direct3D 11's sampler slots per stage
 constexpr uint32_t kDxbcVertexSlot = 32;  // DXBC: the vertex bytes' texture slot, past every texture
+// SPIR-V bindings, as the compiler shifts each register kind: space 0 holds b from binding 0 and t, s and u past them
+// (a draw's vertex bytes, a pass's views, samplers and buffers); spaces 1 up hold t from 0 and s from
+// kSpirvSamplerBinding
+constexpr uint32_t kSpirvPixelFloats = 6;     // the pixel stage's b0
+constexpr uint32_t kSpirvVertexBinding = 16;  // t0 space0, the vertex bytes
+constexpr uint32_t kSpirvPassTexture = 16;    // t0 space0 of a pass
+constexpr uint32_t kSpirvPassSampler = 32;    // s0 space0 of a pass
+constexpr uint32_t kSpirvPassStorage = 48;    // u0 space0 of a pass
+constexpr uint32_t kSpirvSamplerBinding = 64;  // s0 of spaces 1 up
 
 // the instruction's own filters, else the fetch constant's
 inline constexpr uint8_t kFilterFromFetch = 3;

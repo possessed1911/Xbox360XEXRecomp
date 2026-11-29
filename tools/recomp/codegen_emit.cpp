@@ -591,7 +591,10 @@ std::string CodeGen::EmitFunction(uint32_t entry) {
         out += Fmt("#define PPC_RELOAD_%08X%s\n", c, loads.c_str());
     }
     std::string name = Sub(entry);
-    out += Fmt("PPC_FUNC(__imp__%s) {\n", name.c_str());
+    // one function of thousands of labels takes clang minutes to optimise; more than the biggest seen to build quickly
+    constexpr size_t kMaxOptimisedLabels = 1500;
+    const char* kind = labels_.size() > kMaxOptimisedLabels ? "PPC_UNOPTIMISED_FUNC" : "PPC_FUNC";
+    out += Fmt("%s(__imp__%s) {\n", kind, name.c_str());
     out += Declarations();
     if (!entry_first) out += Fmt("\tgoto loc_%08X;\n", entry);
     out += body_;

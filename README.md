@@ -1,6 +1,6 @@
 # Xbox 360 XEX Recomp
 
-A tool for creating unofficial native PC ports of Xbox 360 games. Games are statically recompiled from their PowerPC XEX into native 64 bit Windows executables. The game's PowerPC code is translated to C++ ahead of time. The Xbox 360 kernel, XAM and the XDK libraries are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12 renderer and played through XAudio2. 
+A tool for creating unofficial native PC ports of Xbox 360 games. Games are statically recompiled from their PowerPC XEX into native 64 bit Windows executables. The game's PowerPC code is translated to C++ ahead of time. The Xbox 360 kernel, XAM and the XDK libraries are implemented at the API level on Windows. Everything is drawn with a native Direct3D 12, Direct3D 11 or Vulkan renderer and played through XAudio2. 
 
 For original Xbox games, see [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp).
 
@@ -58,7 +58,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Graphics
 - **Direct3D 9** - Implements the XDK's Direct3D draws, clears, resolves, swaps and queries at the API level, found in each game by signatures.
-- **Native Direct3D 12 Renderer** - Translates the Xenos GPU's shader microcode to HLSL, with rendering on its own thread, reversed depth and the shader and pipeline caches on disk.
+- **Native Direct3D 12, Direct3D 11 and Vulkan Renderers** - Translates the Xenos GPU's shader microcode to HLSL, with rendering on its own thread, reversed depth and the shader and pipeline caches on disk. The `renderer` setting picks one and switches it while the game runs. By default it is the best one for the PC, and one that fails falls back to the others.
 - **Renderer Extensions** - Allows a game to change render targets, add passes and add to the generated shaders through `gpu::Extension`, set with `gpu::SetExtension` from `GameInfo::init`.
 
 ### Audio
@@ -74,7 +74,7 @@ A new XDK build needs `xdk/<build>/layout.toml` and signatures made from titles 
 
 ### Miscellaneous
 - **Boot Splash** - Place a `splash.png` (or `.bmp`) beside the exe to display a splash screen at launch.
-- **Diagnostics** - Enables the Direct3D 12 debug layer with `XEX_D3D12_DEBUG`.
+- **Diagnostics** - Enables the Direct3D 12 debug layer with `XEX_D3D12_DEBUG` and the Vulkan validation layer with `XEX_VULKAN_DEBUG`.
 - **Headless Harness** - Builds and runs a game on Linux without a window, GPU, audio or controller, for testing.
 - **SDK Sync** - Keeps the `sdk/` copies in game repositories in step with this repository.
 
@@ -92,10 +92,12 @@ Changes and enhancements added in this fork on top of upstream `Xbox360XEXRecomp
 - **Win64 `setjmp`/`longjmp` Fix** - Replaced `__builtin_setjmp`/`__builtin_longjmp` on Win64 (`x86_64`) with a custom naked `ppc_jump_save` / `Win64JumpRestore` implementation in `runtime/xdk/setjmp.cpp` and 16-byte aligned jump buffers in `tools/recomp/codegen_emit.cpp`.
 - **Game Code Builder** - Updated `runtime/app/game_code.cpp` and `runtime/app/settings.cpp` for improved recompilation/loading and new host settings.
 
-### Direct3D 12 & Graphics
-- **Multi-Lane Draw Batching** - Added `DrawBatchLanes` / `DrawBatchRun` in `runtime/gpu/backend.h` and `runtime/gpu/d3d12.cpp` to record draw batches across parallel worker lanes.
-- **HDR10 Output** - Added `R10G10B10A2` PQ BT.2020 HDR10 swapchain support (`hdr`, `hdr_peak_nits`, `hdr_paper_white` in `app::Settings`, plus `app::GetHdrInfo` / `SetHdrInfo`).
-- **Performance Profiler** - Added `gpu::PerfStats` and `gpu::g_perf_overlay` for live frame, CPU/GPU thread, draw, barrier, and upload metrics.
+### Graphics (Direct3D 12, Direct3D 11 & Vulkan)
+- **Multi-Lane Draw Batching** - Added `DrawBatchLanes` / `DrawBatchRun` in `runtime/gpu/backend.h`, `runtime/gpu/d3d12.cpp`, and `runtime/gpu/vulkan.cpp` (with parallel primary command buffers and 2-tier `StageSet` descriptor caching) to record draw batches across worker lanes.
+- **HDR10 Output** - Added `R10G10B10A2` PQ BT.2020 HDR10 swapchain support across D3D12, D3D11, and Vulkan (`hdr`, `hdr_peak_nits`, `hdr_paper_white` in `app::Settings`, plus `app::GetHdrInfo` / `SetHdrInfo`).
+- **AMD FSR 1.02 (EASU + RCAS)** - Added `runtime/gpu/fsr1.h` and integrated FSR 1.02 spatial upscaling and RCAS sharpening (`fsr`, `fsr_sharpness` `0–120%`) across D3D12, D3D11, and Vulkan in both SDR and HDR10.
+- **Pre-HUD Post-Processing** - Added `runtime/gpu/postprocess.h` and `Extension::PreHudPostProcess()` for pre-HUD camera-rotation Motion Blur (`motion_blur`, `motion_blur_strength`) and ADS Depth of Field (`dof`, `dof_strength`) across all three backends.
+- **Performance Profiler & Optimization** - Added `gpu::PerfStats` and `gpu::g_perf_overlay` across D3D12, D3D11, and Vulkan, D3D11 1-entry state caches, and ThinLTO on recompiled game code (`cmake/XexRecomp.cmake`).
 - **Format & D3D9 Coverage** - Expanded Xenos format conversions (`runtime/gpu/xenos_format.cpp`), shader/extension hooks (`runtime/gpu/shaders.cpp`, `runtime/gpu/ext.h`), and D3D9 API handling (`runtime/xdk/d3d9.cpp`).
 
 ### Kernel, XAM & Networking

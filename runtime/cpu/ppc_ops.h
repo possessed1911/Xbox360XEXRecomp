@@ -28,6 +28,9 @@ extern "C" __attribute__((used)) inline int _fltused = 0;
 #endif
 
 #define PPC_FUNC(name) extern "C" PPC_HOST_EXPORT void name(PPCContext& __restrict ctx, uint8_t* base)
+// a function too branchy for LLVM's register coalescer, which slows down faster than linearly with labels
+#define PPC_UNOPTIMISED_FUNC(name) \
+    extern "C" PPC_HOST_EXPORT __attribute__((optnone, noinline)) void name(PPCContext& __restrict ctx, uint8_t* base)
 #define PPC_EXTERN_FUNC(name) extern "C" void name(PPCContext& __restrict ctx, uint8_t* base)
 // [xex] trace: logs the caller and arguments on entry, r3 on return
 #define PPC_TRACED_FUNC(name, impl, va)                                       \

@@ -128,6 +128,12 @@ void Load() {
         if (renderer == kRenderers[i]) s.renderer = Renderer(i);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
     s.msaa = t["msaa"].value_or(s.msaa);
+    s.fsr = t["fsr"].value_or(s.fsr);
+    s.fsr_sharpness = std::min(t["fsr_sharpness"].value_or(s.fsr_sharpness), 120u);
+    s.motion_blur = t["motion_blur"].value_or(s.motion_blur);
+    s.motion_blur_strength = std::min(t["motion_blur_strength"].value_or(s.motion_blur_strength), 100u);
+    s.dof = t["dof"].value_or(s.dof);
+    s.dof_strength = std::min(t["dof_strength"].value_or(s.dof_strength), 100u);
     s.async_shaders = t["async_shaders"].value_or(s.async_shaders);
     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
@@ -166,6 +172,12 @@ toml::table Table() {
                   {"renderer", kRenderers[uint32_t(s.renderer)]},
                   {"anisotropic_filtering", int64_t(s.aniso)},
                   {"msaa", int64_t(s.msaa)},
+                  {"fsr", s.fsr},
+                  {"fsr_sharpness", int64_t(s.fsr_sharpness)},
+                  {"motion_blur", s.motion_blur},
+                  {"motion_blur_strength", int64_t(s.motion_blur_strength)},
+                  {"dof", s.dof},
+                  {"dof_strength", int64_t(s.dof_strength)},
                   {"async_shaders", s.async_shaders},
                   {"custom_textures", s.custom_textures},
                   {"dump_textures", s.dump_textures},
@@ -288,5 +300,26 @@ uint32_t BootLanguage() {
     static const uint32_t language = ResolveLanguage(Get().language);
     return language;
 }
+
+namespace {
+std::atomic<int32_t> g_cam_vel_x{0};
+std::atomic<int32_t> g_cam_vel_y{0};
+std::atomic<bool> g_ads_active{false};
+constexpr float kVelScale = 10000.0f;
+}  // namespace
+
+void AccumCameraVelocity(float vx, float vy) {
+    if (vx != 0.0f) g_cam_vel_x.fetch_add(int32_t(std::lround(vx * kVelScale)), std::memory_order_relaxed);
+    if (vy != 0.0f) g_cam_vel_y.fetch_add(int32_t(std::lround(vy * kVelScale)), std::memory_order_relaxed);
+}
+
+void ConsumeCameraVelocity(float& vx, float& vy) {
+    vx = float(g_cam_vel_x.exchange(0, std::memory_order_relaxed)) / kVelScale;
+    vy = float(g_cam_vel_y.exchange(0, std::memory_order_relaxed)) / kVelScale;
+}
+
+void SetAdsActive(bool active) { g_ads_active.store(active, std::memory_order_relaxed); }
+
+bool IsAdsActive() { return g_ads_active.load(std::memory_order_relaxed); }
 
 }  // namespace app

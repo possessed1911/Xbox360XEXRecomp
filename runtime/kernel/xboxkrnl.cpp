@@ -773,11 +773,12 @@ KERNEL_EXPORT(0x12B, RtlImageXexHeaderField) { return HeaderField(a[0], a[1]); }
 
 namespace {
 
-// a module handle per library besides the title's, for XexGetModuleHandle and XexGetProcedureAddress
+// a module handle per library besides the title's, for XexGetModuleHandle and XexGetProcedureAddress; none for xbdm,
+// so titles see no debug monitor
 uint32_t LibraryModule(Library lib) {
     static uint32_t modules[2] = {};
     static std::mutex lock;
-    if (lib == Library::Unknown) return 0;
+    if (lib != Library::Kernel && lib != Library::Xam) return 0;
     std::lock_guard<std::mutex> guard(lock);
     uint32_t& m = modules[uint32_t(lib)];
     if (!m) m = mem::AllocSystem(kLdrSize, 16);
@@ -796,7 +797,7 @@ uint32_t ModuleByName(const std::string& name) {
     Library lib = LibraryFromName(name.c_str());
     if (lib != Library::Unknown) return LibraryModule(lib);
     bool image = name.size() > 4 && name.compare(name.size() - 4, 4, ".xex") == 0;
-    return image && name != "xbdm.xex" ? g_title_module : 0;
+    return image ? g_title_module : 0;
 }
 
 }  // namespace

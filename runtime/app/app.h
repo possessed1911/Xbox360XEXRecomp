@@ -46,6 +46,12 @@ struct Settings {
     Renderer renderer = DefaultRenderer();  // one that fails to start, or loses the GPU, gives way to the others
     uint32_t aniso = 0;              // forced on every texture in place of the game's, 0 off
     uint32_t msaa = 0;               // samples of the title's multisampled targets, 0 off
+    bool fsr = false;                // AMD FSR 1.02 spatial upscaling + RCAS sharpening
+    uint32_t fsr_sharpness = 80;     // 0-120 (80 = 0.4 stops, 100 = 0 stops, 120 = 1.15x boost)
+    bool motion_blur = true;         // pre-HUD camera-rotation directional motion blur
+    uint32_t motion_blur_strength = 10;  // 0-100
+    bool dof = true;                 // pre-HUD ADS depth of field
+    uint32_t dof_strength = 15;      // 0-100
     bool async_shaders = true;       // a draw whose shaders are still being built is skipped; settings file only
     bool custom_textures = true;     // images in textures\replacement\ beside the exe replace the game's
     bool dump_textures = false;      // each texture once into textures\dumps\ beside the exe
@@ -68,6 +74,10 @@ void Save();
 void LogSettings();  // every setting, as the settings file has them
 void LogSystem();    // the machine and the settings, at a run's start
 void ApplyDisplay();  // any thread
+void AccumCameraVelocity(float vx, float vy);
+void ConsumeCameraVelocity(float& vx, float& vy);
+void SetAdsActive(bool active);
+bool IsAdsActive();
 struct HdrInfo {
     bool active = false;            // swapchain is currently HDR10 (R10G10B10A2 PQ BT.2020)
     bool display_capable = false;   // current monitor has Windows HDR enabled

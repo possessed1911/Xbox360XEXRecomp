@@ -73,6 +73,7 @@ public:
 
 std::unique_ptr<Backend> CreateBackend();  // Direct3D 12
 std::unique_ptr<Backend> CreateD3D11Backend();
+std::unique_ptr<Backend> CreateVulkanBackend();
 // the renderer a setting gets: always Direct3D 12 with an extension, which is written for it
 app::Renderer Renderer(app::Renderer setting);
 // the GPU has what the renderer needs; checked once, any thread
@@ -134,5 +135,6 @@ inline std::atomic<uint64_t> g_perf_render_idle_ns{0};
 inline std::atomic<uint64_t> g_perf_apply_ns{0};
 inline std::atomic<uint64_t> g_perf_max_draw_run_sum{0};
 PerfStats GetPerfStats();
+void PublishPerfStats(const PerfStats& s);
 
 }  // namespace gpu

@@ -10,6 +10,7 @@
 
 #define KERNEL_EXPORT(ord, name) GUEST_EXPORT(::kernel::Library::Kernel, ord, name)
 #define XAM_EXPORT(ord, name) GUEST_EXPORT(::kernel::Library::Xam, ord, name)
+#define XBDM_EXPORT(ord, name) GUEST_EXPORT(::kernel::Library::Xbdm, ord, name)
 
 // kernel variable exported by address
 #define KERNEL_DATA(ord, name, size) \

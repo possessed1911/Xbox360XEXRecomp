@@ -101,6 +101,8 @@ public:
     virtual void Sample(uint32_t /*address*/, ShaderStage, uint32_t /*slot*/, uint64_t& /*key*/) {}
     // false when the current draw leaves Sampled flags at 0 (checked after BeginDraw)
     virtual bool NeedsSampled() const { return true; }
+    // true when the current draw is the pre-HUD scene composite and should run host DoF / motion blur
+    virtual bool PreHudPostProcess() const { return false; }
     // a texture or resolve bound: flags go to ShaderHooks::Fetched; decoded holds what Decoded set
     virtual void Sampled(const xenos::TextureFetch&, bool /*resolve*/, uint8_t /*decoded*/, uint8_t& /*flags*/) {}
     // a texture level decoded for upload

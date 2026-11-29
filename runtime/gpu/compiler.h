@@ -7,8 +7,8 @@
 
 #include "gpu/shaders.h"
 
-// HLSL to DXIL through dxcompiler.dll and dxil.dll beside the exe, or to DXBC through Windows' d3dcompiler_47.dll;
-// each target's results kept in a file of its own under cache
+// HLSL to DXIL or SPIR-V through dxcompiler.dll and dxil.dll beside the exe, or to DXBC through Windows'
+// d3dcompiler_47.dll; each target's results kept in a file of its own under cache
 namespace gpu {
 
 bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code,

@@ -132,6 +132,41 @@ bool Compile(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_
     return true;
 }
 
+// SPIR-V for Vulkan 1.3 with the cbuffers laid out as Direct3D's, SV_Position.w as Direct3D's in pixel shaders, and
+// each register kind shifted to where kSpirv* bindings put it
+bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& spirv) {
+    IDxcCompiler3* compiler = ThreadCompiler();
+    if (!compiler) return false;
+    DxcBuffer src{hlsl.data(), hlsl.size(), DXC_CP_UTF8};
+    std::wstring pass_t = std::to_wstring(kSpirvPassTexture);
+    std::wstring pass_s = std::to_wstring(kSpirvPassSampler);
+    std::wstring pass_u = std::to_wstring(kSpirvPassStorage);
+    std::wstring stage_s = std::to_wstring(kSpirvSamplerBinding);
+    const wchar_t* args[] = {L"-spirv", L"-E", L"main", L"-T", profile, L"-HV", L"2021", L"-O3",
+                             L"-fspv-target-env=vulkan1.3", L"-fvk-use-dx-layout", L"-fvk-use-dx-position-w",
+                             L"-fvk-t-shift", pass_t.c_str(), L"0", L"-fvk-s-shift", pass_s.c_str(), L"0",
+                             L"-fvk-u-shift", pass_u.c_str(), L"0", L"-fvk-s-shift", stage_s.c_str(), L"1",
+                             L"-fvk-s-shift", stage_s.c_str(), L"2", L"-fvk-s-shift", stage_s.c_str(), L"3"};
+    ComPtr<IDxcResult> result;
+    if (FAILED(compiler->Compile(&src, args, UINT32(std::size(args)), nullptr, IID_PPV_ARGS(&result)))) {
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    if (FAILED(status)) {
+        ComPtr<IDxcBlobUtf8> err;
+        result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&err), nullptr);
+        LOGE("shader compile failed: %s", err && err->GetStringLength() ? err->GetStringPointer() : "?");
+        return false;
+    }
+    ComPtr<IDxcBlob> obj;
+    result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&obj), nullptr);
+    if (!obj) return false;
+    auto* p = static_cast<const uint8_t*>(obj->GetBufferPointer());
+    spirv.assign(p, p + obj->GetBufferSize());
+    return true;
+}
+
 // FXC at shader model 5; IEEE strict as DXC's -Gis
 bool CompileFxc(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxbc) {
     char target[16] = {};
@@ -283,7 +318,10 @@ bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target)
 
 bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& code, ShaderTarget target) {
     if (FindHlsl(hlsl, profile, code, target)) return true;
-    bool made = target == ShaderTarget::Dxbc ? CompileFxc(hlsl, profile, code) : Compile(hlsl, profile, code);
+    bool made = false;
+    if (target == ShaderTarget::Dxbc) made = CompileFxc(hlsl, profile, code);
+    if (target == ShaderTarget::Dxil) made = Compile(hlsl, profile, code);
+    if (target == ShaderTarget::Spirv) made = CompileSpirv(hlsl, profile, code);
     if (!made) return false;
     Add(target, KeyOf(hlsl, profile), CheckOf(hlsl), code);
     return true;
