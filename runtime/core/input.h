@@ -42,4 +42,17 @@ Pad Poll(int port);
 int KeyboardPort();  // the port the settings give the keyboard and mouse, -1 for none
 void Rumble(int port, uint16_t left, uint16_t right);
 
+// XINPUT_KEYSTROKE flags
+enum KeyFlag : uint16_t { kKeyDown = 0x1, kKeyUp = 0x2, kKeyRepeat = 0x4 };
+
+// a key going down or up in the game window, as XInput hands keystrokes to titles
+struct Keystroke {
+    uint16_t vk = 0;
+    uint16_t unicode = 0;
+    uint16_t flags = 0;
+};
+
+void NoteKey(uint32_t msg, uintptr_t wp, intptr_t lp);  // window thread, every message
+bool TakeKeystroke(Keystroke& out);  // the oldest, false when none wait
+
 }  // namespace input

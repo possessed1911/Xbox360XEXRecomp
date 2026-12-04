@@ -46,6 +46,25 @@ XAM_EXPORT(0x210, XamUserGetSigninState) {
     return SignedIn(a[0]) ? (app::Get().live_signin ? kSignedInToLive : kSignedInLocally) : 0;
 }
 
+// (user, flags, info out): the profile, signed in locally or to LIVE
+XAM_EXPORT(0x227, XamUserGetSigninInfo) {
+    constexpr uint32_t kNoSuchUser = 0x80070525;  // ERROR_NO_SUCH_USER as an HRESULT
+    // XUSER_SIGNIN_INFO: xuid, info flags, signin state, guest number, sponsor user, name
+    constexpr uint32_t kInfoSize = 0x28;
+    constexpr uint32_t kInfoState = 0xC;
+    constexpr uint32_t kInfoName = 0x18;
+    constexpr uint32_t kNameChars = 16;
+    if (!SignedIn(a[0])) return kNoSuchUser;
+    uint32_t info = a[2];
+    std::memset(HostPtr(info), 0, kInfoSize);
+    W64(info, kOfflineXuid);
+    W32(info + kInfoState, app::Get().live_signin ? kSignedInToLive : kSignedInLocally);
+    const std::string tag = xam::Gamertag();
+    const uint32_t copy_len = std::min<uint32_t>(uint32_t(tag.size()), kNameChars - 1u);
+    for (uint32_t i = 0; i < copy_len; i++) W8(info + kInfoName + i, uint8_t(tag[i]));
+    return kErrorSuccess;
+}
+
 // (user, buffer, size): the profile's gamertag
 XAM_EXPORT(0x20E, XamUserGetName) {
     if (!SignedIn(a[0])) return kErrorNoSuchUser;

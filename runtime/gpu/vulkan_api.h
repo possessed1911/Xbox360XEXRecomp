@@ -134,10 +134,33 @@ namespace gpu {
     X(vkGetQueryPoolResults)            \
     X(vkCmdResetQueryPool)              \
     X(vkCmdBeginQuery)                  \
-    X(vkCmdEndQuery)
+    X(vkCmdEndQuery)                    \
+    X(vkQueueSubmit)                    \
+    X(vkQueueWaitIdle)                  \
+    X(vkFreeCommandBuffers)             \
+    X(vkResetCommandBuffer)             \
+    X(vkFreeDescriptorSets)             \
+    X(vkCreateRenderPass)               \
+    X(vkDestroyRenderPass)              \
+    X(vkCreateFramebuffer)              \
+    X(vkDestroyFramebuffer)             \
+    X(vkCmdPipelineBarrier)             \
+    X(vkCmdBeginRenderPass)             \
+    X(vkCmdEndRenderPass)               \
+    X(vkCmdResolveImage)                \
+    X(vkGetBufferDeviceAddress)
 
-// what some drivers lack, null then: HDR metadata
-#define VK_OPTIONAL_DEVICE_FUNCTIONS(X) X(vkSetHdrMetadataEXT)
+// what some drivers lack, null then: HDR metadata, ray tracing's structures and transform feedback
+#define VK_OPTIONAL_DEVICE_FUNCTIONS(X)            \
+    X(vkSetHdrMetadataEXT)                         \
+    X(vkCreateAccelerationStructureKHR)            \
+    X(vkDestroyAccelerationStructureKHR)           \
+    X(vkGetAccelerationStructureBuildSizesKHR)     \
+    X(vkGetAccelerationStructureDeviceAddressKHR)  \
+    X(vkCmdBuildAccelerationStructuresKHR)         \
+    X(vkCmdBindTransformFeedbackBuffersEXT)        \
+    X(vkCmdBeginTransformFeedbackEXT)              \
+    X(vkCmdEndTransformFeedbackEXT)
 
 #define VK_DECLARE_FUNCTION(name) extern PFN_##name name;
 extern PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr;

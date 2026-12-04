@@ -1013,6 +1013,9 @@ XAM_EXPORT(0x49, NetDll_XNetGetTitleXnAddr) {
 
 XAM_EXPORT(0x4B, NetDll_XNetGetEthernetLinkStatus) { return kLinkUp; }
 
+// (caller, reset): flags for system link broadcasts from other versions of the title, none seen
+XAM_EXPORT(0x4C, NetDll_XNetGetBroadcastVersionStatus) { return 0; }
+
 }  // namespace kernel
 
 bool xam::InNetSession() {

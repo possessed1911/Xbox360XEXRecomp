@@ -1,0 +1,98 @@
+# XDK 2.0.20764 data layout the host reads, emitted as XDK_<name> in image_symbols.h
+[layout]
+# the device: fetch constants (32 x 6 dwords), float constants (vertex 256 float4 then pixel 256), bools, loops
+# constants a draw must send (DrawIndexedVertices 826716F0): vertex then pixel, a bit per 4 registers, top bit first
+Device_ConstantsDirty = 0x0
+Device_FetchConstants = 0x480
+Device_VsConstants = 0x780
+Device_BoolConstants = 0x2780
+Device_LoopConstants = 0x27A0
+# the register shadow, a bank per 0x80 registers from 0x2000 (draw flush 826716F0, Resolve 8267EA20)
+Device_Reg2000 = 0x2880
+Device_Reg2080 = 0x28C0
+Device_Reg2100 = 0x28CC
+Device_Reg2180 = 0x2920
+Device_Reg2200 = 0x2934
+Device_Reg2280 = 0x2964
+Device_Reg2300 = 0x29B8
+Device_Reg2380 = 0x2A50
+# fences: writeback block pointer ([0] last fence passed), next fence, flags (bit 1 fences written by the CPU)
+Device_Writeback = 0x2B10
+Device_Fence = 0x2B1C
+Device_GpuFlags = 0x2B3D
+Device_GpuFlagCpuFences = 2
+# the kick in MakeSpace writes the next fence (826767E0 to 82676090)
+Device_KickFences = 1
+# SetFVF 8266D750 points it at the device's own declaration; SetStreamSource 8266FE98 writes the fetch constants
+Device_VertexDeclaration = 0x2FB8
+Device_IndexBuffer = 0x31F4
+Device_RenderTargets = 0x31F8
+Device_DepthStencil = 0x3208
+Device_StreamStrides = 0x3250
+Device_PixelShader = 0x32F4
+Device_VertexShader = 0x32F8
+# BeginVertices 82670DD0 leaves its draw packet's end here, DrawVerticesUP 82671290 moves the ring write to it
+Device_VerticesEnd = 0x3604
+# the command ring: write pointer, segment end, limit, base, segment size, segment start
+Device_RingWrite = 0x30
+Device_RingSegmentEnd = 0x34
+Device_RingLimit = 0x38
+Device_RingBase = 0x3BBC
+Device_RingSegment = 0x3BC4
+Device_RingSegmentStart = 0x3BD4
+# vertical blank (8267C9D8 from InterruptHandler 82675478): callback, count (the time base after it), swaps, a queue of
+# 16 flips {front address, due count} with its read then write index after it, the lock, an event set each time
+Device_VblankCallback = 0x4224
+Device_VblankCount = 0x4228
+Device_Swaps = 0x4240
+Device_FlipQueue = 0x4244
+Device_VblankLock = 0x42D0
+Device_VblankEvent = 0x5F7C
+# the behaviour flags CreateDevice 82678B40 keeps, and the one that leaves out D3D's hardware threads (826843C8)
+Device_CreateFlags = 0x5F38
+Device_NoHardwareThreads = 0x100
+# predicated tiling (BeginTiling 82677558, EndTiling 82677BC0, SetPredication 826773E8): flags byte and its tiling
+# bit, tile count, tile rects (16 bytes each) and their top left aligned to 32 (8 bytes each); SetViewport 826703B8
+# sizes to the extent (x then y) while the targets equal those saved at BeginTiling (the first target, then colour 0
+# to 3 and depth)
+Device_TilingFlags = 0x2B3C
+Device_TilingOn = 0x20
+Device_TileCount = 0x332C
+Device_TileRects = 0x3330
+Device_TileRectsAligned = 0x3420
+Device_TileRectsAlignedStride = 8
+Device_TilingTargets = 0x3314
+Device_TilingExtent = 0x34DC
+Texture_FetchConstant = 0x1C
+# shader objects: the block listing the float literals the library has the GPU load at the draw (shader link
+# 82681E88), and the CPU address their data offsets count from (vertex shader init 8266D658)
+PixelShader_Literals = 0x28
+PixelShader_LiteralBase = 0x18
+VertexShader_Literals = 0x368
+VertexShader_LiteralBase = 0x20
+# shader objects: the container's copy and the microcode (pixel 8266D5E0 and 8266CDB8, vertex 8266D618 and 8266D658);
+# titles place their shaders with these, so the host reads the object at its first draw
+PixelShader_Container = 0x28
+PixelShader_Code = 0x18
+VertexShader_Container = 0x368
+VertexShader_Code = 0x20
+VertexDeclaration_Count = 0x18
+VertexDeclaration_Elements = 0x34
+# index buffer: format (bit 31 32 bit indices, endian at 29), CPU address
+IndexBuffer_Format = 0x0
+IndexBuffer_Address = 0x18
+IndexBuffer_Endian = 29
+Query_Type = 0x4
+# shader containers (0x102A11xx): the header field holding the info block's offset, then the info block
+Shader_Magic = 0x102A11
+Shader_Info = 0x18
+ShaderInfo_Code = 0x0
+ShaderInfo_CodeSize = 0x4
+ShaderInfo_ProgramControl = 0x8
+ShaderInfo_ContextMisc = 0xC
+ShaderInfo_Interpolators = 0x14
+PixelInfo_Inputs = 0x20
+VertexInfo_Skip = 0x18
+VertexInfo_ElementCount = 0x1C
+VertexInfo_OutputCount = 0x20
+VertexInfo_Elements = 0x24

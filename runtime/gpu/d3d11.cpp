@@ -867,6 +867,9 @@ D3D11Backend::~D3D11Backend() {
         Unmap();
         ImGui_ImplDX11_Shutdown();
         ctx_->ClearState();
+        // D3D11 frees the swap chain only at a flush after its last reference, the window takes no other before
+        bb_rtv_.Reset();
+        swap_.Reset();
         ctx_->Flush();
     }
 }

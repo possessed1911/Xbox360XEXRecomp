@@ -40,6 +40,13 @@ Device_RingLimit = 0x38
 Device_RingBase = 0x3A38
 Device_RingSegment = 0x3A40
 Device_RingSegmentStart = 0x3A50
+# vertical blank (82C2C910 from InterruptHandler 82C30A08): callback, count (the time base after it), swaps, a queue of
+# 16 flips {front address, due count} with its read then write index after it, the lock
+Device_VblankCallback = 0x40A0
+Device_VblankCount = 0x40A4
+Device_Swaps = 0x40B8
+Device_FlipQueue = 0x40BC
+Device_VblankLock = 0x4148
 # predicated tiling: flags byte and its tiling bit, tile count, tile rects (16 bytes each) and their top left aligned
 # to 32 (8 bytes each); 8240B0C0 sizes to the extent (x then y) while the targets equal those saved at BeginTiling
 # (the first target, then colour 0 to 3 and depth)

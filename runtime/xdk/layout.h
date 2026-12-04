@@ -29,11 +29,22 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 }  // namespace xdk
 
 #define XDK_KEY(name) ::xdk::LayoutKey{#name, XDK_##name}
+#ifdef IMAGE_LAYOUT_KEYS
+// [xex] releases: the loaded image's layout, known at run time only
+#define XDK_VALUE const uint32_t&
+#define XDK_REQUIRE(lib, ...)                                                               \
+    do {                                                                                    \
+        const ::xdk::LayoutKey keys_[] = {__VA_ARGS__};                                     \
+        if (!::xdk::AllKnown(keys_)) ::xdk::LayoutMissing(lib, keys_, std::size(keys_));    \
+    } while (0)
+#else
+#define XDK_VALUE constexpr uint32_t
 #define XDK_REQUIRE(lib, ...)                                                                      \
     do {                                                                                           \
         static constexpr ::xdk::LayoutKey keys_[] = {__VA_ARGS__};                                 \
         if constexpr (!::xdk::AllKnown(keys_)) ::xdk::LayoutMissing(lib, keys_, std::size(keys_)); \
     } while (0)
+#endif
 
 // keys a config may lack
 #ifndef XDK_Device_FetchConstants
@@ -179,6 +190,30 @@ constexpr bool AllKnown(const LayoutKey (&keys)[N]) {
 #endif
 #ifndef XDK_Device_Vblank
 #define XDK_Device_Vblank 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankCallback
+#define XDK_Device_VblankCallback 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankCount
+#define XDK_Device_VblankCount 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_Swaps
+#define XDK_Device_Swaps 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_FlipQueue
+#define XDK_Device_FlipQueue 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankLock
+#define XDK_Device_VblankLock 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_VblankEvent
+#define XDK_Device_VblankEvent 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_CreateFlags
+#define XDK_Device_CreateFlags 0xFFFFFFFFu
+#endif
+#ifndef XDK_Device_NoHardwareThreads
+#define XDK_Device_NoHardwareThreads 0xFFFFFFFFu
 #endif
 #ifndef XDK_Device_TilingTargets
 #define XDK_Device_TilingTargets 0xFFFFFFFFu

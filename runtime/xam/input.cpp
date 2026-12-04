@@ -19,6 +19,12 @@ constexpr uint32_t kCapsGamepad = 0x4;
 constexpr uint32_t kCapsVibration = 0x10;
 // XINPUT_STATE: PacketNumber, Gamepad
 constexpr uint32_t kStateGamepad = 0x4;
+// XINPUT_KEYSTROKE: VirtualKey, Unicode, Flags, UserIndex, HidCode
+constexpr uint32_t kKeystrokeFlags = 0x4;
+constexpr uint32_t kKeystrokeUser = 0x6;
+constexpr uint32_t kKeystrokeHid = 0x7;
+constexpr uint32_t kFlagKeyboard = 0x2;  // XINPUT_FLAG_KEYBOARD
+constexpr uint32_t kFlagAnyUser = 0x40000000;
 
 // a user index names a port; any user is the first controller plugged in
 int PortOf(uint32_t user) {
@@ -93,6 +99,24 @@ XAM_EXPORT(0x192, XamInputSetState) {
     int port = PortOf(a[0]);
     if (port < 0 || !input::Poll(port).connected) return kErrorDeviceNotConnected;
     input::Rumble(port, R16(a[2]), R16(a[2] + 2));
+    return kErrorSuccess;
+}
+
+// (user index in and out, flags, keystroke out) the keyboard's keystrokes in the game window, oldest first
+XAM_EXPORT(0x198, XamInputGetKeystrokeEx) {
+    int port = input::KeyboardPort();
+    if (port < 0) return kErrorDeviceNotConnected;
+    bool any = (a[1] & kFlagAnyUser) || R32(a[0]) == kAnyUser;
+    if (!(a[1] & kFlagKeyboard) || (!any && R32(a[0]) != uint32_t(port))) return kErrorEmpty;
+    input::Keystroke k;
+    if (!input::TakeKeystroke(k)) return kErrorEmpty;
+    uint32_t out = a[2];
+    W16(out, k.vk);
+    W16(out + 2, k.unicode);
+    W16(out + kKeystrokeFlags, k.flags);
+    W8(out + kKeystrokeUser, uint8_t(port));
+    W8(out + kKeystrokeHid, 0);
+    W32(a[0], uint32_t(port));
     return kErrorSuccess;
 }
 

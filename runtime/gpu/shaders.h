@@ -45,6 +45,7 @@ struct VertexFetch {
     uint16_t address = 0;  // instruction index, what the shader container's elements name
     uint8_t fetch = 0;     // vertex fetch constant as compiled
     uint8_t dst = 0;       // register
+    bool anywhere = false;  // at an index the shader computed, not its own
 };
 
 struct ShaderInfo {

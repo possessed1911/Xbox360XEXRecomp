@@ -28,13 +28,18 @@ public:
     // each shader CreateShader made, with its HLSL at default options: the renderer sets its ShaderHost
     virtual void Adopt(Shader& /*s*/, const std::string& /*hlsl*/) {}
     virtual void Draw(const State& s, const DrawArgs& a) = 0;
-    // count draws in order, which the renderer may record on several threads; get fills draw i, once each
+    // count draws in order, which the renderer may record on several threads; get fills draw i, once each, in order.
+    // finish, when given, completes draw i's own state on whichever thread draws it, right before it
     using DrawSource = std::function<void(size_t, const State*&, const DrawArgs*&)>;
-    virtual void DrawBatch(size_t count, const DrawSource& get) {
+    using DrawFinish = std::function<void(size_t)>;
+    // whether DrawBatch records on several threads now, so gathering draws for it pays
+    virtual bool BatchesDraws() const { return false; }
+    virtual void DrawBatch(size_t count, const DrawSource& get, const DrawFinish& finish = {}) {
         for (size_t i = 0; i < count; i++) {
             const State* s = nullptr;
             const DrawArgs* a = nullptr;
             get(i, s, a);
+            if (finish) finish(i);
             Draw(*s, *a);
         }
     }

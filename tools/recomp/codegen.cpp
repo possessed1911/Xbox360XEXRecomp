@@ -126,7 +126,7 @@ std::string CodeGen::Sub(uint32_t entry) const {
     return it != canon_->names.end() ? Fmt("sub_%08X", it->second) : Fmt("upd_%08X", entry);
 }
 
-const Config& CodeGen::SymbolConfig() const { return canon_ ? canon_->base->cfg : an_.cfg; }
+const Config& CodeGen::SymbolConfig() const { return canon_ ? *canon_->base : an_.cfg; }
 
 // Each symbol's address comes from the DLL's PPCSymbols, in this order, as a title update moves it. Whether it exists
 // and the function names are the base image's, so the executable is the same with or without an update.
@@ -149,20 +149,41 @@ void CodeGen::WriteSymbols(std::vector<uint32_t>& absent) const {
     for (auto& [name, va] : cfg.data)
         s += Fmt("#define SYM_%s dispatch::Symbol(%u)\n#define HAS_%s %d\n", name.c_str(), index++, name.c_str(),
                  va ? 1 : 0);
-    for (auto& [name, v] : cfg.layout) s += Fmt("#define XDK_%s 0x%X\n", name.c_str(), v);
+    if (cfg.layout_keys.empty()) {
+        for (auto& [name, v] : cfg.layout) s += Fmt("#define XDK_%s 0x%X\n", name.c_str(), v);
+    } else {
+        s += Fmt("#define IMAGE_LAYOUT_KEYS %zu\n", cfg.layout_keys.size());
+        for (size_t i = 0; i < cfg.layout_keys.size(); i++)
+            s += Fmt("#define XDK_%s (::dispatch::Layout(%zu))\n", cfg.layout_keys[i].c_str(), i);
+    }
     WriteIfChanged(out_ / "image_symbols.h", s);
 }
 
-// the addresses image_symbols.h reads by index, absent symbols at their placeholders
+// the addresses image_symbols.h reads by index, in the executable's order: symbols the base image lacks at their
+// placeholders, ones only this image lacks 0
 std::string CodeGen::SymbolTable(const std::vector<uint32_t>& absent) const {
     std::string s = "const uint32_t PPCSymbols[] = {";
     size_t count = 0;
     size_t missing = 0;
     auto add = [&](uint32_t va) { s += Fmt("%s0x%Xu,", count++ % 8 ? " " : "\n\t", va); };
-    for (auto& [name, va] : an_.cfg.symbols) add(va ? va : absent[missing++]);
-    for (auto& [name, va] : an_.cfg.data) add(va);
+    auto own = [](const std::map<std::string, uint32_t>& names, const std::string& name) {
+        auto it = names.find(name);
+        return it == names.end() ? 0u : it->second;
+    };
+    const Config& base = SymbolConfig();
+    for (auto& [name, va] : base.symbols) add(va ? own(an_.cfg.symbols, name) : absent[missing++]);
+    for (auto& [name, va] : base.data) add(own(an_.cfg.data, name));
     s += "\n\t0,\n};\n";
     s += Fmt("const char PPCUpdate[] = \"%s\";\n", canon_ ? canon_->sha1.c_str() : "");
+    if (an_.cfg.layout_keys.empty()) return s;
+    // the key count, then each key's value in this image, unknown ones 0xFFFFFFFF
+    s += Fmt("const uint32_t PPCLayout[] = {%zuu,", an_.cfg.layout_keys.size());
+    count = 0;
+    for (const std::string& key : an_.cfg.layout_keys) {
+        auto v = an_.cfg.layout.find(key);
+        add(v != an_.cfg.layout.end() ? v->second : 0xFFFFFFFFu);
+    }
+    s += "\n};\n";
     return s;
 }
 
@@ -279,6 +300,7 @@ void CodeGen::WriteDefs() const {
                               "PPCImageEnd", "PPCEntryPoint", "PPCBodies", "PPCExactCallees", "PPCSymbols",
                               "PPCUpdate"})
         exports += Fmt("    %s DATA\n", table);
+    if (!an_.cfg.layout_keys.empty()) exports += "    PPCLayout DATA\n";
     WriteIfChanged(out_ / "exports.def", library + exports);
     WriteIfChanged(out_ / "imports.def", library + exports);
 }
@@ -307,12 +329,11 @@ bool CodeGen::Run() {
     code_base_ = an_.CodeBase();
     code_words_ = (an_.CodeEnd() - code_base_) / 4;
     if (!an_.cfg.hooks.empty() && !CheckHooks(funcs)) return false;
-    // the executable's stubs: the base image's functions, also when built patched by a title update
-    std::vector<uint32_t> stubs = funcs;
-    if (canon_) {
-        stubs.clear();
-        for (auto& [va, f] : canon_->base->functions) stubs.push_back(va);
-    }
+    // the executable's stubs: the base image's functions, also for a title update or another release
+    std::vector<uint32_t> stubs = canon_ ? canon_->stubs : funcs;
+    std::string stub_list;
+    for (uint32_t f : stubs) stub_list += Fmt("%08X\n", f);
+    WriteIfChanged(out_ / "stubs.txt", stub_list);
     std::vector<uint32_t> absent;
     WriteSymbols(absent);
     WriteShared(funcs, absent);

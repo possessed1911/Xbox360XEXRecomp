@@ -755,7 +755,7 @@ void Translator::EmitVertexFetch(const Fetch& f, uint32_t address) {
     bool own_index = f.Src() == 0 && !f.SrcRel() && f.IndexComponent() == 0 && !index_written_;
     if (!own_index) info_.fetch_anywhere = true;
     uint32_t k = uint32_t(info_.fetches.size());
-    info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst())});
+    info_.fetches.push_back({uint16_t(address), uint8_t(f.VertexConst()), uint8_t(f.Dst()), !own_index});
     Open(f.Predicated() ? (f.PredCondition() ? "if (p)" : "if (!p)") : "");
     std::string index = Reg(f.Src(), f.SrcRel()) + "." + kComp[f.IndexComponent()];
     Line(F("float4 fv = VertexFetch(%u, %s);", k, index.c_str()));

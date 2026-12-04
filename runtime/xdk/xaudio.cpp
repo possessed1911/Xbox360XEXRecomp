@@ -77,15 +77,15 @@ constexpr uint32_t kXmaStreamBytes = 8;
 constexpr uint32_t kXmaStreamChannels = 0x04;
 constexpr uint32_t kSourceEffects = 0x44;
 // packet done callback fn({context, packet context, status}) and its context
-constexpr uint32_t kSourceDoneCallback = XDK_XAudio_SourceDoneCallback;
-constexpr uint32_t kSourceDoneContext = XDK_XAudio_SourceDoneContext;
+XDK_VALUE kSourceDoneCallback = XDK_XAudio_SourceDoneCallback;
+XDK_VALUE kSourceDoneContext = XDK_XAudio_SourceDoneContext;
 constexpr uint32_t kDoneInfoBytes = 12;
 constexpr uint32_t kAborted = 0x80004004;  // E_ABORT, a flushed packet's status
 // 16 bit PCM is 1 in every build, the other numbers move between builds
 constexpr uint32_t kTypePcm = 1;
-constexpr uint32_t kTypePcm8 = XDK_XAudio_SourcePcm8;
-constexpr uint32_t kTypeFloat = XDK_XAudio_SourceFloat;
-constexpr uint32_t kTypeXma = XDK_XAudio_SourceXma;
+XDK_VALUE kTypePcm8 = XDK_XAudio_SourcePcm8;
+XDK_VALUE kTypeFloat = XDK_XAudio_SourceFloat;
+XDK_VALUE kTypeXma = XDK_XAudio_SourceXma;
 // submix voice init: its input format {u8 type, u8 channels, u32 rate}, then the channels its effects put out
 constexpr uint32_t kSubmixChannels = 0x01;
 constexpr uint32_t kSubmixRate = 0x04;
@@ -98,7 +98,7 @@ constexpr uint32_t kPacketBytes = 0x04;
 constexpr uint32_t kPacketLoops = 0x08;
 constexpr uint32_t kPacketLoopStart = 0x0C;
 constexpr uint32_t kPacketLoopLength = 0x10;
-constexpr uint32_t kPacketContext = XDK_XAudio_PacketContext;
+XDK_VALUE kPacketContext = XDK_XAudio_PacketContext;
 // the source part's 8 word packet: loop start and end in frames
 constexpr uint32_t kBufferLoopEnd = 0x10;
 constexpr uint32_t kBufferPacketContext = 0x1C;
@@ -108,6 +108,7 @@ constexpr uint32_t kMaxLoops = 0xFF;
 constexpr uint8_t kStatePlaying = 0x01;
 constexpr uint8_t kStateStarted = 0x40;
 constexpr uint32_t kStartDeferred = 0x1;  // Start waits for XAudioStartDeferredVoices
+constexpr uint32_t kSubmitLast = 0x1;     // Submit: no packets follow this one
 
 struct Voice;
 
@@ -789,8 +790,8 @@ std::vector<Slot> SourceSlots() {
 
 // a build without the source part's place keeps plain handles
 void ShapeVoice(uint32_t h) {
-    constexpr uint32_t kSourcePart = XDK_XAudio_VoiceSourcePart;
-    if constexpr (kSourcePart == xdk::kUnknown) return;
+    XDK_VALUE kSourcePart = XDK_XAudio_VoiceSourcePart;
+    if (kSourcePart == xdk::kUnknown) return;
     static const uint32_t voice_vtable = MakeVtable(VoiceSlots());
     static const uint32_t source_vtable = MakeVtable(SourceSlots());
     W32(h, voice_vtable);
@@ -918,6 +919,7 @@ void GetFormatMethod(PPCContext& ctx, uint8_t*) {
 // (source part, {buffer, bytes, loops, loop start, loop end, ...}, flags)
 void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
     uint32_t p = uint32_t(ctx.r[4]);
+    uint32_t flags = uint32_t(ctx.r[5]);
     ctx.r[3] = WithVoice(uint32_t(ctx.r[3]), [&](Voice& v) {
         Packet k;
         k.buffer = Virtual(R32(p + kPacketBuffer));
@@ -929,6 +931,7 @@ void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
         k.context = R32(p + kBufferPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);
+        v.ending = (flags & kSubmitLast) != 0;
         return kOk;
     });
 }
@@ -1122,7 +1125,7 @@ HLE_FUNC(XAudioCreateSourceVoice) {
     if (!v->channels || v->channels > kMaxChannels || !v->rate) return kInvalidArg;
     v->outputs = DefaultOutputs(v->channels);
     ReadEffects(ctx, *v, R32(init + kSourceEffects));
-    if constexpr (kSourceDoneCallback != xdk::kUnknown && kSourceDoneContext != xdk::kUnknown) {
+    if (kSourceDoneCallback != xdk::kUnknown && kSourceDoneContext != xdk::kUnknown) {
         v->done_callback = R32(init + kSourceDoneCallback);
         v->done_context = R32(init + kSourceDoneContext);
     }
@@ -1276,12 +1279,12 @@ HLE_FUNC(XAudioVoice_SetVoiceOutputVolume) {
 #endif
 
 #ifdef SUB_XAudioVoice_GetVoiceState
-// (voice, u8 state out)
+// (voice, u8 state out): a started voice that ran dry still plays, as the console's waits for more packets
 HLE_FUNC(XAudioVoice_GetVoiceState) {
     uint32_t out = a[1];
     return WithVoice(a[0], [&](Voice& v) {
         uint8_t state = v.pending ? kStateStarted : 0;
-        if (v.started && !v.packets.empty()) state = kStatePlaying | kStateStarted;
+        if (v.started) state = kStatePlaying | kStateStarted;
         W8(out, state);
         return kOk;
     });
@@ -1334,10 +1337,10 @@ HLE_FUNC(XAudioSourceVoice_StartInner) { return Start(a[0], a[1]); }
 #endif
 
 #ifdef SUB_XAudioSourceVoice_Discontinuity
-// no more packets follow: the voice stops when the queued ones are played
+// no more packets follow: the voice stops when the queued ones are played; an empty queue leaves it as it is
 HLE_FUNC(XAudioSourceVoice_Discontinuity) {
     return WithVoice(a[0], [](Voice& v) {
-        v.ending = true;
+        if (!v.packets.empty()) v.ending = true;
         return kOk;
     });
 }
@@ -1347,6 +1350,7 @@ HLE_FUNC(XAudioSourceVoice_Discontinuity) {
 // (voice, packet, flags)
 HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
     uint32_t p = a[1];
+    uint32_t flags = a[2];
     return WithVoice(a[0], [&](Voice& v) {
         Packet k;
         k.buffer = Virtual(R32(p + kPacketBuffer));
@@ -1357,9 +1361,10 @@ HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
         k.loop_start = R32(p + kPacketLoopStart) / align;
         uint32_t length = R32(p + kPacketLoopLength) / align;
         k.loop_end = length ? k.loop_start + length : 0;
-        if constexpr (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
+        if (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);
+        v.ending = (flags & kSubmitLast) != 0;
         return kOk;
     });
 }

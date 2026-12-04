@@ -10,9 +10,14 @@ namespace xex {
 namespace {
 
 // package header
+constexpr uint32_t kContentId = 0x32C;
+constexpr uint32_t kContentIdBytes = 20;
 constexpr uint32_t kHeaderSize = 0x340;
+constexpr uint32_t kContentType = 0x344;
 constexpr uint32_t kTitleId = 0x360;
 constexpr uint32_t kVolume = 0x379;
+constexpr uint32_t kDisplayName = 0x411;  // UTF-16
+constexpr uint32_t kDisplayNameBytes = 0x80;
 
 // STFS volume descriptor
 constexpr uint32_t kBlockSeparation = 2;
@@ -79,6 +84,26 @@ struct Blocks {
 bool IsPackage(const uint8_t* p, size_t size) {
     if (size < 4) return false;
     return !std::memcmp(p, "CON ", 4) || !std::memcmp(p, "LIVE", 4) || !std::memcmp(p, "PIRS", 4);
+}
+
+bool ReadPackageInfo(const std::filesystem::path& path, PackageInfo& info) {
+    uint8_t h[kDisplayName + kDisplayNameBytes] = {};
+    std::ifstream f(path, std::ios::binary);
+    if (!f.read(reinterpret_cast<char*>(h), sizeof(h)) || !IsPackage(h, sizeof(h))) return false;
+    info.content_type = Be32(h + kContentType);
+    info.title_id = Be32(h + kTitleId);
+    info.content_id.clear();
+    for (uint32_t i = 0; i < kContentIdBytes; i++) {
+        info.content_id += "0123456789ABCDEF"[h[kContentId + i] >> 4];
+        info.content_id += "0123456789ABCDEF"[h[kContentId + i] & 15];
+    }
+    info.display_name.clear();
+    for (uint32_t i = 0; i < kDisplayNameBytes; i += 2) {
+        uint16_t c = Be16(h + kDisplayName + i);
+        if (!c) break;
+        info.display_name += c < 0x80 ? char(c) : '?';
+    }
+    return true;
 }
 
 std::vector<std::filesystem::path> PackagesIn(const std::filesystem::path& dir) {

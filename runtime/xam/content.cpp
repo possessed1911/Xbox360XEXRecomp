@@ -7,6 +7,7 @@
 
 #include "core/log.h"
 #include "xam/xam.h"
+#include "xex/package.h"
 
 namespace fs = std::filesystem;
 
@@ -102,12 +103,25 @@ struct Split {
 };
 std::vector<Split> g_splits;  // set again to move a split, e.g. with the signed in player
 
-// the host folders a user's packages of a type are in: the type's own, then its split ones, each once
+// the host folders a user's packages of a type are in: the type's own, the one every profile shares (downloadable
+// content is kept there), then its split ones, each once
 std::vector<fs::path> TypeHosts(uint32_t user, uint32_t type) {
     std::vector<fs::path> hosts{ResolvePath(TypeFolder(user, type), 0)};
+    auto add = [&](const fs::path& host) {
+        if (std::find(hosts.begin(), hosts.end(), host) == hosts.end()) hosts.push_back(host);
+    };
+    add(ResolvePath(TypeFolder(kUserIndexNone, type), 0));
     for (const Split& s : g_splits)
-        if (s.type == type && std::find(hosts.begin(), hosts.end(), s.host) == hosts.end()) hosts.push_back(s.host);
+        if (s.type == type) add(s.host);
     return hosts;
+}
+
+// the package's folder in host found by its file name, empty when it is not there
+fs::path FindPackage(const fs::path& host, const std::string& file) {
+    std::error_code ec;
+    for (auto& e : fs::directory_iterator(host, ec))
+        if (e.is_directory() && ReadPackage(e.path()).file == file) return e.path();
+    return {};
 }
 
 // where a new package goes: its split's folder when its file name starts with the prefix
@@ -121,10 +135,8 @@ fs::path NewPackageHost(uint32_t user, uint32_t type, const std::string& file) {
 fs::path PackageFolder(uint32_t user, uint32_t data, bool make) {
     uint32_t type = R32(data + kContentType);
     std::string file = FileNameOf(data);
-    std::error_code ec;
     for (const fs::path& host : TypeHosts(user, type))
-        for (auto& e : fs::directory_iterator(host, ec))
-            if (e.is_directory() && ReadPackage(e.path()).file == file) return e.path();
+        if (fs::path found = FindPackage(host, file); !found.empty()) return found;
     fs::path host = make ? NewPackageHost(user, type, file) : fs::path();
     return host.empty() ? host : FreeFolder(host, DisplayNameOf(data), file);
 }
@@ -190,7 +202,9 @@ XAM_EXPORT(0x259, XamContentCreateEx) { return CreateContent(a, a[8]); }
 
 // (root name, overlapped)
 XAM_EXPORT(0x25A, XamContentClose) {
-    DeleteSymbolicLink(RootLink(ReadCString(a[0])));
+    std::string root = RootLink(ReadCString(a[0]));
+    if (std::string host = ResolvePath(root, 0); !host.empty()) CloseFilesIn(host);
+    DeleteSymbolicLink(root);
     return Complete(a[1], kErrorSuccess);
 }
 
@@ -198,7 +212,7 @@ XAM_EXPORT(0x25A, XamContentClose) {
 XAM_EXPORT(0x25B, XamContentDelete) {
     fs::path folder = PackageFolder(a[0], a[1], false);
     std::error_code ec;
-    if (folder.empty() || !fs::remove_all(folder, ec)) return Complete(a[2], kErrorPathNotFound);
+    if (folder.empty() || !fs::remove_all(folder, ec) || ec) return Complete(a[2], kErrorPathNotFound);
     fs::remove(LegacyName(folder), ec);
     return Complete(a[2], kErrorSuccess);
 }
@@ -277,6 +291,42 @@ namespace xam {
 
 void MountContent(uint32_t type, const std::string& host) {
     for (uint32_t user : {0u, kUserIndexNone}) kernel::MountFolder(kernel::TypeFolder(user, type), host);
+}
+
+void InstallContent(const std::string& dir) {
+    fs::path host = kernel::ResolvePath(kernel::TypeFolder(kUserIndexNone, xex::kMarketplaceContent), 0);
+    if (host.empty()) return;
+    for (const fs::path& path : xex::PackagesIn(dir)) {
+        xex::PackageInfo info;
+        bool ours = xex::ReadPackageInfo(path, info) && info.content_type == xex::kMarketplaceContent &&
+                    info.title_id == kernel::LoadedImage().title_id;
+        if (!ours || !kernel::FindPackage(host, info.content_id).empty()) continue;
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
+        std::vector<uint8_t> data(f ? size_t(f.tellg()) : 0);
+        f.seekg(0).read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size()));
+        xex::Package package;
+        std::string error = "cannot be read";
+        if (!f || !package.Load(data, error)) {
+            LOGE("content: %s: %s", path.filename().string().c_str(), error.c_str());
+            continue;
+        }
+        // written beside the type's folder and moved in whole, so a package cut short is installed again
+        fs::path part = host.parent_path() / (info.content_id + ".part");
+        std::error_code ec;
+        fs::remove_all(part, ec);
+        for (const xex::Package::File& file : package.files) {
+            std::string name = file.name;
+            std::replace(name.begin(), name.end(), '\\', '/');
+            fs::create_directories((part / name).parent_path(), ec);
+            std::ofstream(part / name, std::ios::binary)
+                .write(reinterpret_cast<const char*>(file.data.data()), std::streamsize(file.data.size()));
+        }
+        std::ofstream(part / kernel::kContentInfo) << info.display_name << "\n" << info.content_id << "\n";
+        fs::create_directories(host, ec);
+        fs::path folder = kernel::FreeFolder(host, info.display_name, info.content_id);
+        fs::rename(part, folder, ec);
+        LOGR("content: %s installed in %s", info.display_name.c_str(), folder.string().c_str());
+    }
 }
 
 void SplitContent(uint32_t type, const std::string& prefix, const std::string& host) {

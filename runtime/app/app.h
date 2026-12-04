@@ -106,6 +106,7 @@ struct GameFiles {
     std::filesystem::path dir;
     std::vector<uint8_t> xex;
     std::vector<uint8_t> update;  // a title update package the config names, when assets holds one
+    const char* config = nullptr;  // a release's config, null for the xex this executable was made from
 };
 bool FindGame(GameFiles& game);
 std::string Sha1(const std::vector<uint8_t>& data);  // lower case hex
@@ -147,6 +148,15 @@ struct Option {  // a setting in the settings file, flag or value
     bool* flag;
     uint32_t* value;
 };
+// another release of the game the executable runs: its xex, that xex's SHA-1, the config it builds from (one with
+// [xex] release_of), its name when the player picks between it and the game, and its folder beside assets
+struct Release {
+    const char* xex;
+    const char* sha1;
+    const char* config;
+    const wchar_t* name;
+    const char* folder;
+};
 struct GameInfo {
     const wchar_t* title;        // window and splash
     const wchar_t* short_title;  // message boxes
@@ -156,6 +166,7 @@ struct GameInfo {
     const wchar_t* splash;       // .bmp or .png beside the exe
     const wchar_t* missing;      // message when neither the game files nor a disc image are found
     std::vector<std::pair<const char*, const char*>> images;  // xex file name, executable name
+    std::vector<Release> releases;
     std::vector<Option> options;
     // the settings file's toml::table, for what options cannot hold
     void (*load)(const void* table);

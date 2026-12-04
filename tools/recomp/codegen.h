@@ -41,12 +41,13 @@ struct Summary {
     std::vector<uint32_t> callees;
 };
 
-// A build patched by a title update. The executable's side is the base image's: its symbols by base name, its stubs
-// over the base functions. The updated functions that are moved base functions keep the base names.
+// A build patched by a title update, or another release of the game. The executable's side is the base image's: its
+// symbols by base name, its stubs over the base functions. Functions that are base functions keep the base names.
 struct Canonical {
-    const Analysis* base = nullptr;
-    std::string sha1;  // the update's package
-    std::unordered_map<uint32_t, uint32_t> names;  // updated entry to its base entry
+    const Config* base = nullptr;
+    std::vector<uint32_t> stubs;  // the base image's functions, each a stub in the executable
+    std::string sha1;  // a title update's package, "" for a release
+    std::unordered_map<uint32_t, uint32_t> names;  // this image's entry to its base entry
 };
 
 class CodeGen {

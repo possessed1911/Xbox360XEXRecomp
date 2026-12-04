@@ -20,7 +20,7 @@
 #include "kernel/disc.h"
 #include "xex/package.h"
 
-extern const char kImageSha1[];  // the xex recompiled into this executable, written by CMake
+extern const char kImageSha1[];  // the xex recompiled into this executable, written by xex_recomp
 
 namespace app {
 
@@ -29,11 +29,12 @@ namespace {
 namespace fs = std::filesystem;
 
 // assets beside the exe or in any folder above it (the build output)
-fs::path FindAssets() {
+// a folder beside the exe or up to five folders above it
+fs::path FindFolder(const char* name) {
     auto dir = ExeDir();
     std::error_code ec;
     for (int i = 0; i < 6; i++) {
-        if (fs::is_directory(dir / "assets", ec)) return dir / "assets";
+        if (fs::is_directory(dir / name, ec)) return dir / name;
         if (!dir.has_parent_path() || dir.parent_path() == dir) break;
         dir = dir.parent_path();
     }
@@ -51,6 +52,8 @@ bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
 void AddUpdate(const fs::path& assets, GameFiles& game) {
     if (!*IMAGE_UPDATES) return;
     for (const fs::path& path : xex::PackagesIn(assets)) {
+        xex::PackageInfo info;
+        if (!xex::ReadPackageInfo(path, info) || info.content_type != xex::kInstallerContent) continue;
         std::vector<uint8_t> file;
         if (!ReadHostFile(path, file)) continue;
         std::string sha = Sha1(file);
@@ -80,7 +83,7 @@ std::string Sha1(const std::vector<uint8_t>& data) {
 }
 
 bool FindGame(GameFiles& game) {
-    fs::path assets = FindAssets();
+    fs::path assets = FindFolder("assets");
     std::vector<fs::path> isos;
     std::error_code ec;
     if (!assets.empty())
@@ -112,8 +115,37 @@ bool FindGame(GameFiles& game) {
         return false;
     };
 
+    // a release in its own folder, or a folder down as a disc's game sits
+    const Release* release = nullptr;
+    fs::path release_dir;
+    std::vector<uint8_t> release_xex;
+    for (const Release& r : kGame.releases) {
+        fs::path folder = FindFolder(r.folder);
+        if (release || folder.empty()) continue;
+        std::vector<fs::path> dirs = {folder};
+        for (auto& e : fs::directory_iterator(folder, ec))
+            if (e.is_directory(ec)) dirs.push_back(e.path());
+        for (const fs::path& dir : dirs)
+            if (!release && ReadHostFile(dir / r.xex, release_xex) && Sha1(release_xex) == r.sha1) {
+                release = &r;
+                release_dir = dir;
+            }
+    }
+    auto start_release = [&] {
+        LOGR("Game: %s in %s, the release %s builds", release->xex, release_dir.string().c_str(), release->config);
+        game = {release_dir, std::move(release_xex), {}, release->config};
+        return true;
+    };
+
     std::vector<uint8_t> xex;
-    if (!assets.empty() && ReadHostFile(assets / IMAGE_XEX, xex) && consider(assets, std::move(xex), nullptr)) {
+    bool extracted = !assets.empty() && ReadHostFile(assets / IMAGE_XEX, xex);
+    // the game and a release both there: the player picks
+    if (release && ((extracted && Sha1(xex) == kImageSha1) || !isos.empty())) {
+        int pick = Choose(L"Which version do you want to start?", {kGame.short_title, release->name});
+        if (pick < 0) return false;
+        if (pick == 1) return start_release();
+    }
+    if (extracted && consider(assets, std::move(xex), nullptr)) {
         AddUpdate(assets, game);
         return true;
     }
@@ -132,6 +164,8 @@ bool FindGame(GameFiles& game) {
         AddUpdate(assets, game);
         return true;
     }
+
+    if (release) return start_release();
 
     if (other_name.empty()) {
         MessageBoxW(nullptr, kGame.missing, kGame.short_title, MB_ICONERROR);

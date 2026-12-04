@@ -28,6 +28,8 @@
 #include "image_symbols.h"
 #include "kernel/disc.h"
 
+extern const char kImageSha1[];  // the xex recompiled into this executable, written by xex_recomp
+
 namespace app {
 
 namespace {
@@ -122,6 +124,7 @@ fs::path ConfigFor(const std::wstring& exe) {
     for (auto& e : fs::directory_iterator(CompilerDir() / "config", ec)) {
         try {
             toml::table t = toml::parse_file(e.path().string());
+            if (t["xex"]["release_of"]) continue;  // a release's, taken when its game is found (StaleTargets)
             if (fs::path(t["xex"]["library"].value_or(std::string())) == exe + L".dll") return e.path();
         } catch (const toml::parse_error&) {
         }
@@ -196,6 +199,7 @@ bool Current(const Target& target) {
     if (ec) return false;
     std::ifstream f(StampFile(*target.image));
     if (!f) {
+        if (target.image->xex == IMAGE_XEX && Sha1(target.xex) != kImageSha1) return false;  // another release's game
         if (built <= fs::last_write_time(ExeDir() / (target.image->exe + L".exe"), ec)) return false;
         return BuiltUpdate(CodeDll(*target.image)) == (target.update.empty() ? "" : Sha1(target.update));
     }
@@ -218,14 +222,15 @@ bool ReadXex(const GameFiles& game, const char* name, std::vector<uint8_t>& out)
     return disc && disc->Load(name, out);
 }
 
-std::vector<Target> StaleTargets(const GameFiles& game, const std::vector<Image>& images) {
+std::vector<Target> StaleTargets(const GameFiles& game, std::vector<Image>& images) {
     std::vector<Target> stale;
-    for (const Image& image : images) {
+    for (Image& image : images) {
         Target target{&image};
         if (!ReadXex(game, image.xex.c_str(), target.xex)) {
             LOGR("Game code: no %s in the game files, %ls is not built", image.xex.c_str(), image.exe.c_str());
             continue;
         }
+        if (game.config && image.xex == IMAGE_XEX) image.config = CompilerDir() / "config" / game.config;
         target.update = game.update;
         if (!StampFor(image, target.xex, target.update, target.stamp) || Current(target)) continue;
         stale.push_back(std::move(target));

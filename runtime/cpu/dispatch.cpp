@@ -12,6 +12,7 @@
 
 #include <xmmintrin.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "core/log.h"
+#include "image_symbols.h"
 #include "kernel/kernel.h"
 
 #ifdef _WIN32
@@ -57,6 +59,17 @@ const PPCImport* g_import_list = PPCImports;
 PPCFunc* const* g_bodies = PPCBodies;
 const uint32_t* g_symbols = PPCSymbols;
 uint32_t g_entry = PPCEntryPoint;
+#endif
+
+#ifdef IMAGE_LAYOUT_KEYS
+static_assert(IMAGE_LAYOUT_KEYS <= dispatch::kMaxLayoutKeys);
+
+// the image's layout values, its key count first; false when the executable was built for other keys
+bool TakeLayout(const uint32_t* layout) {
+    if (!layout || layout[0] != IMAGE_LAYOUT_KEYS) return false;
+    std::copy_n(layout + 1, IMAGE_LAYOUT_KEYS, dispatch::g_layout);
+    return true;
+}
 #endif
 
 // host functions the guest reaches by address: kernel exports through import variables, callbacks the host hands out
@@ -150,6 +163,9 @@ bool Load(const std::filesystem::path& dll) {
     g_exact = reinterpret_cast<const uint8_t*>(GetProcAddress(m, "PPCExactCallees"));
     g_symbols = reinterpret_cast<const uint32_t*>(GetProcAddress(m, "PPCSymbols"));
     if (!g_mappings || !g_import_list || !lo || !hi || !entry || !g_bodies || !g_exact || !g_symbols) return false;
+#ifdef IMAGE_LAYOUT_KEYS
+    if (!TakeLayout(reinterpret_cast<const uint32_t*>(GetProcAddress(m, "PPCLayout")))) return false;
+#endif
     g_lo = *lo;
     g_hi = *hi;
     g_entry = *entry;
@@ -166,6 +182,9 @@ void Init() {
 #ifndef _WIN32
     g_lo = PPCCodeBase;
     g_hi = PPCCodeEnd;
+#ifdef IMAGE_LAYOUT_KEYS
+    if (!TakeLayout(PPCLayout)) std::abort();
+#endif
 #endif
     g_table.assign((g_hi - g_lo) / 4, nullptr);
     size_t n = 0;
@@ -186,6 +205,8 @@ void Init() {
 PPCFunc* Body(uint32_t index) { return g_bodies[index]; }
 
 uint32_t Symbol(uint32_t index) { return g_symbols[index]; }
+
+uint32_t g_layout[kMaxLayoutKeys] = {};
 
 PPCFunc* Find(uint32_t guest) {
     if (!InCode(guest) || (guest & 3)) return nullptr;

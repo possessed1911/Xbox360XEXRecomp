@@ -84,8 +84,10 @@ PixelShader_Container = 0x38
 PixelShader_Code = 0x18
 VertexShader_Container = 0x250
 VertexShader_Code = 0x30
-# XAudio source voice types past 1 (16 bit PCM): 8 bit PCM (Bink 8278CA48), XMA (XACT 825EA418)
+# XAudio source voice types past 1 (16 bit PCM): 8 bit PCM (Bink 8278CA48), XMA (XACT 825EA418), 32 bit float as the
+# mixer's own format (XHV 82662A80 gives its submix input type 0 and its driver source voice the same)
 XAudio_SourcePcm8 = 2
+XAudio_SourceFloat = 0
 XAudio_SourceXma = 4
 # source voice init: packet done callback and its context (8260E3C8, part ctor 826062C8, done 825FF698), the
 # packet's context (SubmitPacket body 82605468)

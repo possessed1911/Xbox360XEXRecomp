@@ -146,6 +146,15 @@ void ReportMessage(uint32_t app, uint32_t message) {
     if (first) LOGR("XMsg app %08X message %08X answered empty", app, message);
 }
 
+// music player status, block (user, state out, override out): no player, both 0, else the title mutes its sound
+constexpr uint32_t kMsgMusicStatus = 0x7001B;
+
+void AnswerMusicStatus(uint32_t block) {
+    for (uint32_t out : {R32(block + 4), R32(block + 8)}) {
+        if (out) W32(out, 0);
+    }
+}
+
 }  // namespace
 
 // the invite app's accepted invite query (XInviteGetAcceptedInfo): none is ever accepted, which the console answers with
@@ -155,6 +164,10 @@ constexpr uint32_t kHresultFail = 0x80004005;
 
 XAM_EXPORT(0x1F4, XMsgInProcessCall) {
     if (a[1] == kMsgInviteAccepted) return kHresultFail;
+    if (a[1] == kMsgMusicStatus) {
+        AnswerMusicStatus(a[2]);
+        return kErrorSuccess;
+    }
     ReportMessage(a[0], a[1]);
     return kErrorSuccess;
 }

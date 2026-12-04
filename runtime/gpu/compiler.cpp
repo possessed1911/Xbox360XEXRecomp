@@ -167,11 +167,12 @@ bool CompileSpirv(const std::string& hlsl, const wchar_t* profile, std::vector<u
     return true;
 }
 
-// FXC at shader model 5; IEEE strict as DXC's -Gis
+// FXC at shader model 5 and its default optimization, as level 3 takes far longer on the translated shaders; IEEE
+// strict as DXC's -Gis
 bool CompileFxc(const std::string& hlsl, const wchar_t* profile, std::vector<uint8_t>& dxbc) {
     char target[16] = {};
     for (size_t i = 0; i + 1 < std::size(target) && profile[i]; i++) target[i] = char(profile[i]);
-    UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_IEEE_STRICTNESS;
+    UINT flags = D3DCOMPILE_IEEE_STRICTNESS;
     ComPtr<ID3DBlob> obj;
     ComPtr<ID3DBlob> err;
     HRESULT hr = D3DCompile(hlsl.data(), hlsl.size(), nullptr, nullptr, nullptr, "main", target, flags, 0, &obj, &err);
@@ -327,15 +328,16 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
     return true;
 }
 
-void Post(std::function<void()> job) {
+void Post(std::function<void()> job, bool first) {
     Pool& p = P();
     {
         std::lock_guard lock(p.lock);
-        p.jobs.push_back(std::move(job));
+        if (first) p.jobs.push_front(std::move(job));
+        else p.jobs.push_back(std::move(job));
         if (!p.started) {
             p.started = true;
-            // the title's threads, the render thread and audio keep theirs
-            int n = std::clamp(int(std::thread::hardware_concurrency()) - 3, 1, 4);
+            // a core in two, past the title's busiest threads; more made the game stutter at full CPU
+            int n = std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6);
             for (int i = 0; i < n; i++) std::thread(Run).detach();
             LOGR("shader build threads: %d", n);
         }

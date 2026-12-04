@@ -355,7 +355,7 @@ void ReadImports(const Reader& r, Image& img) {
         ImportLibrary lib;
         lib.version = r.U32(o + 0x1C);
         lib.min_version = r.U32(o + 0x20);
-        uint16_t name = r.U16(o + 0x24);
+        uint16_t name = r.U16(o + 0x24) & 0xFF;  // older XDK builds leave a stray high byte
         uint16_t records = r.U16(o + 0x26);
         if (name < names.size()) lib.name = names[name];
         for (uint32_t k = 0; k < records && r.Has(o + 0x28 + k * 4, 4); k++) {

@@ -21,4 +21,9 @@ PPCFunc* const* Table();  // for PPCContext::table
 PPCFunc* const* Imports();  // for PPCContext::imports
 uint32_t HostThunk(PPCFunc* fn);
 
+// [xex] releases: the loaded image's XDK layout values by key, which image_symbols.h's XDK_ names read
+constexpr uint32_t kMaxLayoutKeys = 256;
+extern uint32_t g_layout[kMaxLayoutKeys];
+inline const uint32_t& Layout(uint32_t index) { return g_layout[index]; }
+
 }  // namespace dispatch

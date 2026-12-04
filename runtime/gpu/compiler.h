@@ -25,8 +25,8 @@ struct HlslKey {
 HlslKey KeyHlsl(const std::string& hlsl, const wchar_t* profile);
 bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target = ShaderTarget::Dxil);
 
-// runs job on a shader build thread
-void Post(std::function<void()> job);
+// runs job on a shader build thread; first puts it ahead of the jobs waiting
+void Post(std::function<void()> job, bool first = false);
 
 // fast 64 bit hash for the caches
 uint64_t Hash64(const void* data, size_t n, uint64_t seed = 0);

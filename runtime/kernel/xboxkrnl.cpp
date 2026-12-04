@@ -811,6 +811,23 @@ KERNEL_EXPORT(0x195, XexGetModuleHandle) {
     return handle ? kSuccess : kObjectNameNotFound;
 }
 
+// (name, flags, minimum version, handle out): the system libraries, always loaded; no other image loads
+KERNEL_EXPORT(0x199, XexLoadImage) {
+    std::string name = a[0] ? ReadCString(a[0]) : std::string();
+    Library lib = LibraryFromName(name.c_str());
+    uint32_t handle = lib == Library::Unknown ? 0 : LibraryModule(lib);
+    if (a[3]) W32(a[3], handle);
+    if (!handle) LOGR("XexLoadImage %s: not a system library", name.c_str());
+    return handle ? kSuccess : kObjectNameNotFound;
+}
+
+// (module): a system library stays loaded
+KERNEL_EXPORT(0x1A1, XexUnloadImage) {
+    if (ModuleLibrary(a[0]) != Library::Unknown) return kSuccess;
+    LOGR("XexUnloadImage %08X: not a system library", a[0]);
+    return kInvalidHandle;
+}
+
 // (module, ordinal, address out)
 KERNEL_EXPORT(0x197, XexGetProcedureAddress) {
     uint32_t address = ExportAddress(ModuleLibrary(a[0]), a[1]);

@@ -127,14 +127,24 @@ struct File : Object {
     bool delete_on_close = false;
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
     File() : Object(ObjType::File) {}
-    ~File() override {
-        if (fp) std::fclose(fp);
-        if (delete_on_close) {
-            std::error_code ec;
-            fs::remove(host, ec);
-        }
-    }
+    ~File() override;
 };
+
+// host files open for the guest, so closing a content package can close the files a title left open in it
+std::mutex g_open_lock;
+std::vector<File*> g_open;
+
+File::~File() {
+    {
+        std::lock_guard<std::mutex> lock(g_open_lock);
+        std::erase(g_open, this);
+    }
+    if (fp) std::fclose(fp);
+    if (delete_on_close) {
+        std::error_code ec;
+        fs::remove(host, ec);
+    }
+}
 
 struct Link : Object {
     std::string target;
@@ -290,6 +300,18 @@ void MountFolder(const std::string& console, const std::string& host) {
     std::lock_guard<std::mutex> lock(g_links_lock);
     g_devices[Upper(Normalize(console))] = host;
     LOGR("files: %s is kept in %s", console.c_str(), host.c_str());
+}
+
+// as the console unmounting a package: files still open in it are written out and their handles stop working
+void CloseFilesIn(const std::string& host) {
+    std::string folder = (fs::path(host) / "").string();
+    std::lock_guard<std::mutex> lock(g_open_lock);
+    for (File* f : g_open) {
+        if (f->host.string().compare(0, folder.size(), folder) != 0) continue;
+        std::lock_guard<std::mutex> io(f->io);
+        if (f->fp) std::fclose(f->fp);
+        f->fp = nullptr;
+    }
 }
 
 bool DeleteSymbolicLink(const std::string& link) {
@@ -513,6 +535,10 @@ uint32_t OpenHostFile(const std::string& host, bool exists, const OpenRequest& r
     f->xbox = Normalize(r.name);
     f->fp = fp;
     f->delete_on_close = r.options & kDeleteOnClose;
+    {
+        std::lock_guard<std::mutex> lock(g_open_lock);
+        g_open.push_back(f.get());
+    }
     W32(r.handle_out, NewHandle(f));
     IoStatus(r.iosb, kSuccess, m.info);
     Report("open %s", r.name.c_str());
