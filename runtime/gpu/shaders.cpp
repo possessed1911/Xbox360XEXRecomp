@@ -309,7 +309,6 @@ const char* kPreludeEnd = R"(    float4 g_clip[6];
     uint g_point_ps;
 };
 
-static float4 r[64];
 static float ps;
 static bool p;
 static int a0;
@@ -358,10 +357,13 @@ float3 CubeDir(float3 c) {
 const char* kDxbcPrelude = R"(#define select(c, a, b) ((c) ? (a) : (b))
 #define or(a, b) ((a) || (b))
 cbuffer Swizzles : register(b4) { uint4 g_swizzles[8]; };
+float SwzComp(float4 v, uint s) {
+    return s < 4 ? (s < 2 ? (s == 0 ? v.x : v.y) : (s == 2 ? v.z : v.w)) : (s == 5 ? 1.0 : 0.0);
+}
 float4 Swizzled(float4 v, uint t) {
     uint m = g_swizzles[t >> 2][t & 3];
-    float c[6] = {v.x, v.y, v.z, v.w, 0, 1};
-    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
+    if (m == 0x688u) return v;
+    return float4(SwzComp(v, m & 7), SwzComp(v, (m >> 3) & 7), SwzComp(v, (m >> 6) & 7), SwzComp(v, (m >> 9) & 7));
 }
 )";
 
@@ -393,7 +395,9 @@ float Comp32(uint v, uint flags) {
     return (flags & 2) ? float(v) : float(v) / 4294967295.0;
 }
 
-float Pick(float4 v, uint s) { return s < 4 ? v[s] : (s == 5 ? 1.0 : 0.0); }
+float Pick(float4 v, uint s) {
+    return s < 4 ? (s < 2 ? (s == 0 ? v.x : v.y) : (s == 2 ? v.z : v.w)) : (s == 5 ? 1.0 : 0.0);
+}
 
 float4 VertexFetch(uint k, float index) {
     uint4 d = g_vfetch[k];
@@ -484,7 +488,8 @@ private:
     std::string CompareHook(const Alu& a);
     std::string Sampler(uint32_t t) const;
     std::string ScalarExpr(const Alu& a);
-    std::string Reg(uint32_t index, bool rel) const;
+    bool HasRelativeReg(const std::vector<Cf>& cfs) const;
+    std::string Reg(uint32_t index, bool rel);
     uint32_t Binding(const Fetch& f);
     uint8_t DxbcSampler(const TextureBinding& b) const;
     std::string Head() const;
@@ -498,6 +503,8 @@ private:
     ShaderTarget target_;
     std::string body_;
     int indent_ = 0;
+    bool rel_reg_ = false;        // any instruction indexes r[] relative to aL
+    uint64_t used_regs_ = 0;      // direct registers referenced when !rel_reg_
     bool index_written_ = false;  // vertex: r0.x, where the vertex's index arrives, written
     // pixel: per register the flagged texture plus one its last 2D fetch read, 0 none (CompareSite)
     uint8_t fetched_[64] = {};
@@ -507,8 +514,45 @@ private:
     bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
 };
 
-std::string Translator::Reg(uint32_t index, bool rel) const {
-    return rel ? F("r[(%u + aL) & 63]", index) : F("r[%u]", index);
+bool Translator::HasRelativeReg(const std::vector<Cf>& cfs) const {
+    for (const Cf& cf : cfs) {
+        if (!cf.IsExec()) continue;
+        for (uint32_t k = 0; k < cf.Count(); k++) {
+            uint32_t at = cf.Address() + k;
+            if (size_t(at) * 3 + 3 > dwords_) break;
+            const uint32_t* w = code_ + at * 3;
+            if (cf.Serialize() >> (2 * k) & 1) {
+                Fetch f{w[0], w[1], w[2]};
+                if (f.SrcRel() || f.DstRel()) return true;
+            } else {
+                Alu a{w[0], w[1], w[2]};
+                uint32_t vop = a.VectorOp();
+                uint32_t sop = a.ScalarOp();
+                bool vector = a.VectorMask() || (vop >= kPredSetEPush && vop <= kKillNe) || vop == kMaxA;
+                bool scalar = sop != kRetainPrev || a.ScalarMask();
+                uint32_t used = vector ? VectorOperands(vop) : 0;
+                bool const_op = ScalarConstOp(sop);
+                for (int n = 1; n <= 3; n++) {
+                    bool scalar_reads = n == 3 && scalar && ScalarReadsSource(sop);
+                    if ((uint32_t(n) <= used || scalar_reads) && a.IsReg(n) && !(n == 3 && const_op) &&
+                        (a.Reg(n) & 64)) {
+                        return true;
+                    }
+                }
+                if (!a.Export() && ((a.VectorMask() && a.VectorDestRel()) || (a.ScalarMask() && a.ScalarDestRel()))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+std::string Translator::Reg(uint32_t index, bool rel) {
+    if (rel_reg_) return rel ? F("r[(%u + aL) & 63]", index) : F("r[%u]", index);
+    uint32_t r = index & 63;
+    used_regs_ |= 1ull << r;
+    return F("g_r%u", r);
 }
 
 // source n as a float4 before its swizzle; a constant's relative flag is picked by the sources before it, read or not
@@ -536,8 +580,8 @@ std::string Translator::Source(const Alu& a, int n, bool force_const) {
 }
 
 std::string Translator::Sampler(uint32_t t) const {
-    if (Dxbc()) return F("s%u", info_.sampler_slots[t]);
-    if (!opt_.sampler_heap) return F("s%u", t);
+    if (Dxbc()) return F("g_s%u", info_.sampler_slots[t]);
+    if (!opt_.sampler_heap) return F("g_s%u", t);
     return F("g_samplers[g_%s_samplers[%u].%c]", Pixel() ? "ps" : "vs", (t & 31) / 4, "xyzw"[t % 4]);
 }
 
@@ -564,7 +608,8 @@ std::string Translator::CompareHook(const Alu& a) {
     if (!flipped && !(FetchedSource(a, 2) && OneComponent(a, 1))) return {};
     int fetches = flipped ? 1 : 2;
     uint32_t t = fetched_[a.Reg(fetches) & 63] - 1u;
-    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), flipped ? "s2.x" : "s1.x", flipped};
+    bool stacked = t < 32 && t < info_.textures.size() && info_.textures[t].dimension == kDim3D && opt_.stacked[t];
+    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), flipped ? "s2.x" : "s1.x", flipped, stacked};
     std::string hooked = Hooks().Compare(site);
     hooked_ = hooked_ || !hooked.empty();
     return hooked;
@@ -688,7 +733,7 @@ void Translator::EmitAlu(const Alu& a) {
             // the register's number hides in the opcode's low bit, the source select and the middle swizzle bits
             uint32_t swz = a.Swizzle(3);
             uint32_t reg = (sop & 1) | uint32_t(a.IsReg(3)) << 1 | (swz & 0x3C);
-            std::string sb = F("r[%u].%c", reg, kComp[Bits(swz, 0, 2)]);
+            std::string sb = Reg(reg, false) + "." + kComp[Bits(swz, 0, 2)];
             // the register takes the constant's abs and negate
             if (a.AbsConstants()) sb = "abs(" + sb + ")";
             if (a.Negate(3)) sb = "-" + sb;
@@ -842,11 +887,9 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         uint32_t t = Binding(f);
         uint32_t dim = f.Dimension();
         bool cube = dim == kDimCube;
-        bool stacked = dim == kDim3D && opt_.stacked[t & 31];
-        bool volume = dim == kDim3D && !opt_.flat[t & 31] && !stacked;
+        bool stacked = dim == kDim3D && t < 32 && opt_.stacked[t];
+        bool volume = dim == kDim3D && !(t < 32 && opt_.flat[t]) && !stacked;
         const char* uvt = (volume || stacked) ? "float3" : "float2";
-        if (volume || stacked) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
-        else Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
         if (cube) Line("float2 uv = tc.xy;");
         else if (dim == kDim1D) Line("float2 uv = float2(tc.x, 0.5);");
         else Line(F("%s uv = tc.%s;", uvt, (volume || stacked) ? "xyz" : "xy"));
@@ -855,13 +898,32 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         int32_t oz = f.Offset(2);
         // a resolve holds s host texels per title texel: coordinates and offsets in title texels, and its texel i
         // read (s - 1) / 2 back, where the console's texel i would be
-        bool planar = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31] && !stacked);
-        if (Pixel() && planar && t < 32) {
+        bool planar = dim == kDim2D || (dim == kDim3D && t < 32 && opt_.flat[t] && !stacked);
+        bool fast_planar = Pixel() && planar && t < 32 && op == kTextureFetch && !f.Unnormalized() && !ox && !oy;
+        bool need_size = !fast_planar && (op == kGetWeights || (Pixel() && planar && t < 32) || stacked ||
+                                          (!cube && (f.Unnormalized() || ox || oy || oz)));
+        if (need_size) {
+            if (volume || stacked) Line(F("float3 size; t%u.GetDimensions(size.x, size.y, size.z);", t));
+            else Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
+        }
+        if (fast_planar) {
+            resolve_fetches_ = true;
+            Open(F("if ((g_resolved_ps >> %u & 1) != 0)", t));
+            Line(F("float2 size; t%u.GetDimensions(size.x, size.y);", t));
+            Line(F("if ((g_point_ps >> %u & 1) != 0) uv = PointTexel(uv, size, 2 * g_resolve_shift + 1);", t));
+            Line("else uv -= g_resolve_shift / size;");
+            Close();
+        } else if (Pixel() && planar && t < 32) {
             resolve_fetches_ = true;
             Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
             if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
             if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
-            Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+            if (op == kTextureFetch) {
+                Line(F("if ((g_point_ps >> %u & 1) != 0) uv = PointTexel(uv, size, 2 * h + 1);", t));
+                Line("else uv -= h / size;");
+            } else {
+                Line("uv -= h / size;");
+            }
         } else {
             if (stacked) {
                 if (f.Unnormalized()) Line("uv.xy /= size.xy;");
@@ -904,7 +966,7 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         }
         Line("float4 ft = " + fetch + ";");
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
-        bool plane = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
+        bool plane = dim == kDim2D || (dim == kDim3D && t < 32 && (opt_.flat[t] || opt_.stacked[t]));
         bool flagged = Pixel() && plane && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;
@@ -912,7 +974,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
             Line(F("g_tc%u = tc;", t));
             coords_kept_ |= 1u << t;
         }
-        std::string fetched = op == kTextureFetch ? Hooks().Fetched(t, opt_.tex_flags[t & 31]) : std::string();
+        std::string fetched =
+            Pixel() && op == kTextureFetch && t < 32 ? Hooks().Fetched(t, opt_.tex_flags[t]) : std::string();
         if (!fetched.empty()) Line(fetched);
         EmitWrite(Reg(f.Dst(), f.DstRel()), f.DstSwizzle(), "ft");
     } else {
@@ -1072,6 +1135,13 @@ void Translator::EmitDispatch(const std::vector<Cf>& cfs) {
 std::string Translator::Head() const {
     std::string s = Dxbc() ? kDxbcPrelude : "";
     s += kPrelude + Hooks().Constants() + kPreludeEnd;
+    if (rel_reg_) {
+        s += "static float4 r[64];\n";
+    } else {
+        for (uint32_t i = 0; i < 64; i++) {
+            if (used_regs_ >> i & 1) s += F("static float4 g_r%u;\n", i);
+        }
+    }
     std::string stage = Pixel() ? kPixelPrelude : kVertexPrelude;
     // DXBC has no register spaces: the vertex bytes take a texture slot; SPIR-V's sit in set 0 with the constants
     if (Dxbc() && !Pixel()) stage.replace(stage.find("t0, space1"), 10, F("t%u", kDxbcVertexSlot));
@@ -1120,19 +1190,20 @@ void CommitAlu() {
     if (resolve_fetches_) s += kPointTexel;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
-        const char* type = opt_.stacked[i & 31]
-                               ? "Texture2DArray"
-                               : kTypes[opt_.flat[i & 31] ? kDim2D : info_.textures[i].dimension & 3];
+        uint32_t dim = info_.textures[i].dimension & 3;
+        bool stacked = dim == kDim3D && i < 32 && opt_.stacked[i];
+        bool flat = dim == kDim3D && i < 32 && opt_.flat[i] && !stacked;
+        const char* type = stacked ? "Texture2DArray" : kTypes[flat ? kDim2D : dim];
         s += F("%s<float4> t%u : register(%s);\n", type, i, Slot('t', i).c_str());
         bool slot_owner = !Dxbc() || info_.sampler_slots[i] == i;
-        if (!opt_.sampler_heap && slot_owner) s += F("SamplerState s%u : register(%s);\n", i, Slot('s', i).c_str());
+        if (!opt_.sampler_heap && slot_owner) s += F("SamplerState g_s%u : register(%s);\n", i, Slot('s', i).c_str());
     }
     return s;
 }
 
 std::string Translator::Entry() const {
     if (!Pixel()) {
-        return R"(
+        return std::string(R"(
 struct VOut {
     float4 pos : SV_Position;
     float4 o[16] : TEXCOORD0;
@@ -1142,8 +1213,8 @@ struct VOut {
 
 VOut main(uint id : SV_VertexID) {
     // SV_VertexID leaves out the draw's base vertex
-    r[0].x = float(int(id) + g_base_vertex);
-    Run();
+)") + (rel_reg_ ? "    r[0].x = float(int(id) + g_base_vertex);\n" : "    g_r0.x = float(int(id) + g_base_vertex);\n") +
+               R"(    Run();
     float4 pos = o_pos;
 )" + Hooks().Position() + R"(    // VTX_W0_FMT clear: w is given as 1/w
     if (!(g_vtx_fmt & 4)) pos.w = 1 / pos.w;
@@ -1177,18 +1248,20 @@ struct POut {
     }
     if (info_.writes_depth) s += "    float depth : SV_Depth;\n";
     if (!info_.exports && !info_.writes_depth) s += "    float4 c0 : SV_Target0;\n";
-    s += R"(};
-
-POut main(PIn i) {
-    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];
-    if (g_input_shift != 0) {
-        [unroll] for (uint k = 0; k < 16; k++) r[k] -= (ddx_fine(i.v[k]) + ddy_fine(i.v[k])) * g_input_shift;
+    s += "};\n\nPOut main(PIn i) {\n";
+    if (rel_reg_) {
+        s += "    [unroll] for (uint k = 0; k < 16; k++) r[k] = i.v[k];\n";
+    } else {
+        for (uint32_t k = 0; k < 16; k++) {
+            if (used_regs_ >> k & 1) s += F("    g_r%u = i.v[%u];\n", k, k);
+        }
     }
-)";
     // VPOS as whole pixels, VFACE in the sign of x as the console hands them over
     if (opt_.vpos_reg >= 0) {
+        uint32_t vr = uint32_t(opt_.vpos_reg) & 63;
         s += "    float2 vpos = max(i.pos.xy * g_vpos_scale - 0.5, 0.0);\n";
-        s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n", opt_.vpos_reg & 63);
+        s += F("    %s = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n",
+               rel_reg_ ? F("r[%u]", vr).c_str() : F("g_r%u", vr).c_str());
     }
     if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
     s += "    Run();\n";
@@ -1220,10 +1293,13 @@ POut main(PIn i) {
 
 std::string Translator::Translate() {
     std::vector<Cf> cfs = ParseControlFlow(code_, dwords_);
+    rel_reg_ = HasRelativeReg(cfs);
     bool branches = std::any_of(cfs.begin(), cfs.end(), [](const Cf& cf) { return cf.Branches(); });
     indent_ = 1;
     if (branches) EmitDispatch(cfs);
     else EmitStraight(cfs);
+    if (!Pixel()) used_regs_ |= 1ull;
+    if (Pixel() && opt_.vpos_reg >= 0) used_regs_ |= 1ull << (opt_.vpos_reg & 63);
     info_.kills = body_.find("Kill(") != std::string::npos;
     return Head() + "\nvoid Run() {\n" + body_ + "}\n" + Entry();
 }

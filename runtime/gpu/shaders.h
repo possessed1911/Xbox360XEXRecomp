@@ -88,6 +88,7 @@ struct CompareSite {
     std::string coords;  // float3, the last of those fetches' coordinates
     std::string value;   // float, what the fetched values are compared against
     bool flipped = false;  // lit where a fetched value is above value, not at or below it
+    bool stacked = false;  // the texture is a Texture2DArray, not a Texture2D
 };
 
 // what a renderer extension adds to every translated shader

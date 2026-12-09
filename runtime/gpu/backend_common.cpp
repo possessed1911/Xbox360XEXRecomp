@@ -152,17 +152,16 @@ void FillDrawConstants(const State& s, uint32_t width, uint32_t height, float sc
         yo += float(SignedBits(wo, 16, 15));
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
-    // pixel centre covers that whole title pixel. Screen passes read their inputs the rest of the way back to copy
-    // pixel exact; depth or stencil tested draws read them where they cover, the way a shadow mask they look up was
-    // drawn
+    // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
+    bool screen_space = !Bits(vte, 0, 1);
     if (whole_centres) {
-        xo += 0.5f / scale;
-        yo += 0.5f / scale;
+        float half = screen_space ? 0.5f : 0.5f / scale;
+        xo += half;
+        yo += half;
     }
     c = {};
-    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
-    if (whole_centres && !tested) c.input_shift = (scale - 1) / 2;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;

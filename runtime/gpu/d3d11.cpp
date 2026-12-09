@@ -6,6 +6,7 @@
 #include "gpu/compiler.h"
 #include "gpu/ext.h"
 #include "gpu/fsr1.h"
+#include "gpu/gpu_segments.h"
 #include "gpu/latency.h"
 #include "gpu/postprocess.h"
 #include "gpu/shaders.h"
@@ -50,7 +51,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr int kFrames = 3;  // frames in flight, as the Direct3D 12 renderer keeps
-constexpr uint32_t kDataRing = 64u << 20;   // indices and vertex bytes, discarded and started over when full
+constexpr uint32_t kDataRing = 128u << 20;  // indices and vertex bytes, discarded and started over when full
+constexpr uint32_t kStaticData = 64u << 20;  // persistent VRAM cache for watched static vertex/index buffers
 constexpr uint32_t kConstRing = 16u << 20;  // constant buffers, discarded and started over when full
 constexpr uint32_t kDrawData = 16u << 20;   // a draw's indices and vertices, at most
 constexpr uint32_t kDrawConsts = 64u << 10;  // a draw's constant buffers, at most
@@ -136,6 +138,31 @@ D3D11_TEXTURE_ADDRESS_MODE AddressMode(uint32_t clamp) {
     }
 }
 
+// 16 bit indices straight into the ring, byte order fixed; 0xFFFF is already D3D11's 16 bit strip cut
+IndexRange CopyIndices16Native(const uint8_t* in, uint32_t count, bool swap, uint16_t* out) {
+    uint16_t lo = 0xFFFF;
+    uint16_t hi = 0;
+    if (swap) {
+        for (uint32_t i = 0; i < count; i++) {
+            uint16_t v;
+            std::memcpy(&v, in + i * 2, 2);
+            v = __builtin_bswap16(v);
+            lo = std::min(lo, v);
+            hi = std::max(hi, uint16_t(v == 0xFFFF ? 0 : v));
+            out[i] = v;
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            uint16_t v;
+            std::memcpy(&v, in + i * 2, 2);
+            lo = std::min(lo, v);
+            hi = std::max(hi, uint16_t(v == 0xFFFF ? 0 : v));
+            out[i] = v;
+        }
+    }
+    return {lo, hi};
+}
+
 // the fetch constant's swizzle as the translated shaders' Swizzled reads it: 3 bits a component, 4 zero, 5 one
 uint32_t Swizzle(const xenos::TextureFetch& t) {
     uint8_t s[4] = {t.swizzle[0], t.swizzle[1], t.swizzle[2], t.swizzle[3]};
@@ -202,6 +229,13 @@ struct Texture {
 // who hashes a texture ahead: a pool thread or, when it is wanted first, the render thread
 enum HashState : uint32_t { kHashWaiting, kHashTaken, kHashDone };
 
+// a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
+    float shift = 0;
+};
+
 // a resolve's copy, read in place of the guest texture at its address
 struct Resolved {
     ComPtr<ID3D11Texture2D> tex;
@@ -213,6 +247,8 @@ struct Resolved {
     uint32_t height = 0;
     float scale = 1;     // host texels per title texel
     uint32_t faces = 1;
+    bool cube = false;
+    bool depth = false;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
 };
 
@@ -257,6 +293,7 @@ struct StateKey {
     uint32_t stencil = 0;  // read and write masks
     uint32_t su_mode = 0;
     float poly_offset[2] = {};
+    uint32_t depth_float24 = 0;  // 1 when RB_DEPTH_INFO is D24FS8
 };
 
 // a ring of dynamic memory written ahead of the GPU: no overwrite while it fits, a discard and a new epoch when not
@@ -275,7 +312,7 @@ struct Alloc {
 
 // Fenced draws read guest memory the title leaves alone until a fence past them passes, so what a fenced draw
 // uploaded is used again by later ones until a fence passes or the ring starts over (an epoch)
-constexpr size_t kKeptUploads = 4096;  // a power of two
+constexpr size_t kKeptUploads = 16384;  // a power of two
 
 struct KeptVertices {
     const uint8_t* data = nullptr;
@@ -283,6 +320,14 @@ struct KeptVertices {
     uint64_t end = 0;
     uint64_t epoch = 0;
     uint32_t offset = 0;  // in the data ring
+    uint64_t static_epoch = 0;
+    uint32_t static_offset = 0;  // in static_data_ (VRAM)
+    bool watched = false;
+    uint32_t pa = 0;
+    uint32_t bytes = 0;
+    uint64_t write_sum = 0;
+    uint64_t writes_seen = 0;
+    uint32_t rewrites = 0;
 };
 
 struct KeptIndices {
@@ -293,11 +338,19 @@ struct KeptIndices {
     uint32_t offset = 0;
     uint32_t min = 0;
     uint32_t max = 0;
+    uint64_t static_epoch = 0;
+    uint32_t static_offset = 0;  // in static_data_ (VRAM)
+    bool watched = false;
+    uint32_t pa = 0;
+    uint32_t bytes = 0;
+    uint64_t write_sum = 0;
+    uint64_t writes_seen = 0;
+    uint32_t rewrites = 0;
 };
 
 size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
     uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(data)) + a * 31 + b) * 0x9E3779B97F4A7C15ull;
-    return size_t(h >> 52) & (kKeptUploads - 1);
+    return size_t(h >> 50) & (kKeptUploads - 1);
 }
 
 // the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
@@ -328,8 +381,12 @@ float4 resolve(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
     float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
+    if (opts.y != 0) {
+        c = img.Load(at, 0);
+    } else {
+        for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
+        c /= opts.x;
+    }
 #elif FILTER
     float2 size;
     img.GetDimensions(size.x, size.y);
@@ -420,7 +477,7 @@ struct Perf {
 };
 Perf g_perf;
 
-void LogPerf() {
+void LogPerf(std::string* logged = nullptr) {
     Perf& p = g_perf;
     p.frames++;
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - p.start).count();
@@ -466,15 +523,21 @@ void LogPerf() {
     s.tex_mb = p.tex_bytes / kMb / n;
     PublishPerfStats(s);
 
-    LOGR("perf: %.1f fps, %.2f ms/frame | per frame %.0f draws, %.1f resolves, %.1f clears, %.1f texture uploads "
-         "%.2f MB, %.2f MB uploaded | %u shaders made",
-         n / secs, secs * 1000 / n, p.draws / n, p.resolves / n, p.clears / n, p.tex_uploads / n,
-         p.tex_bytes / n / kMb, p.upload_bytes / n / kMb, p.shaders);
+    LOGR("perf: %.1f fps (%.2f ms) | title_wait %.2f ms, title_d3d %.2f ms, render_idle %.2f ms, gpu_wait %.2f ms, "
+         "present %.2f ms (flip %.2f) | draw %.2f ms (idx %.2f, vtx %.2f, tex %.2f, const %.2f) | apply %.2f, "
+         "res %.2f, post %.2f",
+         s.fps, s.frame_ms, s.title_wait_ms, s.title_d3d_ms, s.render_idle_ms, s.gpu_wait_ms, s.present_ms, s.flip_ms,
+         s.draw_ms, s.idx_ms, s.vtx_ms, s.tex_ms, s.const_ms, s.apply_ms, s.resolve_ms, s.post_present_ms);
+    LOGR("perf: %.0f draws (max_run %.0f), %.1f res, %.1f clr, %.1f queries, %.1f fences | "
+         "upload %.1f MB (vtx %.1f MB %.0f/%.0f, idx %.1f MB %.0f/%.0f, tex %.1f MB %.1f up) | %u sh",
+         s.draws, s.max_draw_run, p.resolves / n, p.clears / n, s.queries, s.fences, s.upload_mb, s.vtx_mb, s.vtx_hits,
+         s.vtx_misses, s.idx_mb, s.idx_hits, s.idx_misses, s.tex_mb, s.tex_uploads, p.shaders);
     p = Perf{};
+    if (logged) *logged = "1";
 }
 
 const char* kHdrPresentHlsl = R"(
-cbuffer P : register(b0) { float4 game_rect; float4 uv_scale; float4 opts; };
+cbuffer P : register(b0) { float4 game_rect; float4 uv_scale; float4 opts; uint4 swz; };
 Texture2D<float4> game_tex : register(t0);
 Texture2D<float4> ui_tex : register(t1);
 SamplerState ls : register(s0);
@@ -485,6 +548,11 @@ O vs(uint id : SV_VertexID) {
     o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
     o.uv = t;
     return o;
+}
+float4 SwizzleHdr(float4 v) {
+    float c[6] = {v.x, v.y, v.z, v.w, 0.0, 1.0};
+    uint m = swz.x;
+    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
 }
 float4 hdr_present(O i) : SV_Target {
     static const float3x3 kRec709ToRec2020 = float3x3(
@@ -498,7 +566,7 @@ float4 hdr_present(O i) : SV_Target {
     float2 guv = (i.uv - game_rect.xy) / game_rect.zw;
     float3 lin2020 = 0;
     if (guv.x >= 0.0 && guv.x <= 1.0 && guv.y >= 0.0 && guv.y <= 1.0) {
-        float3 g = max(game_tex.SampleLevel(ls, guv * uv_scale.xy, 0).rgb, 0.0);
+        float3 g = max(SwizzleHdr(game_tex.SampleLevel(ls, guv * uv_scale.xy, 0)).rgb, 0.0);
         float3 lin709 = pow(g, 2.2);
         float mx = max(lin709.r, max(lin709.g, lin709.b));
         float knee = max_rel * 0.8;
@@ -588,7 +656,8 @@ private:
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b);
-    ID3D11ShaderResourceView* TextureView(const TextureBinding& b, const uint32_t fetch[6]);
+    ID3D11ShaderResourceView* TextureView(const TextureBinding& b, const uint32_t fetch[6],
+                                          const xenos::TextureFetch& t, float& shift);
     Texture* EnsureTexture(const xenos::TextureFetch& t);
     Texture* FrameTexture(const uint32_t fetch[6], const xenos::TextureFetch& t);
     void HashAhead();
@@ -599,7 +668,9 @@ private:
     void LatchPackImage(Texture& tex);
     void CreatePackTexture(Texture& r, const texturedumper::Image& img);
     void ReleasePackTextures();
-    ID3D11SamplerState* Sampler(const TextureBinding& b, const uint32_t fetch[6]);
+    D3D11_SAMPLER_DESC SamplerDesc(const TextureBinding& b, const uint32_t fetch[6], const xenos::TextureFetch& t,
+                                   uint32_t aniso_level) const;
+    ID3D11SamplerState* Sampler(const D3D11_SAMPLER_DESC& d);
     void BindTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
 
     // draws
@@ -624,9 +695,10 @@ private:
 
     // resolves, copies and present
     Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
-                             uint32_t faces = 1);
+                             uint32_t faces = 1, bool cube = false);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
+    bool CanMsResolve(DXGI_FORMAT fmt);
     void CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r);
     void CopyResolved(Resolved& from, Resolved& to, const Rect& src, const Rect& dst);
     void LatchCpuRead(const uint32_t fetch[6]);
@@ -651,7 +723,7 @@ private:
     void TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]);
     void ResizeSwap();
     void BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h);
-    void BlitToSwapHdr(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, bool has_ui);
+    void BlitToSwapHdr(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h, bool has_ui);
     void RenderUi();
     void ShowFrame(const xenos::TextureFetch& t);
     void ApplySettings();
@@ -704,7 +776,9 @@ private:
     ComPtr<ID3D11Device5> dev5_;   // fences, where the driver has them
     ComPtr<ID3D11DeviceContext4> ctx4_;
     ComPtr<ID3D11Fence> fence_;
+    HANDLE fence_event_ = nullptr;
     uint64_t fence_value_ = 0;
+    uint64_t frame_fence_[kFrames] = {};
     std::shared_ptr<latency::FrameFence> latency_fence_;
     ComPtr<IDXGISwapChain3> swap_;
     ComPtr<ID3D11RenderTargetView> bb_rtv_;
@@ -741,6 +815,51 @@ private:
     float cam_vel_x_ = 0.0f, cam_vel_y_ = 0.0f;
     ComPtr<ID3D11Query> frame_done_[kFrames];
     bool frame_issued_[kFrames] = {};
+    // per-pass GPU time: a timestamp where each pass starts, read back once the frame's GPU work is past
+    ComPtr<ID3D11Query> ts_disjoint_[kFrames];
+    ComPtr<ID3D11Query> ts_query_[kFrames][GpuSegments::kStamps];
+    bool ts_ready_ = false;
+    bool ts_on_ = false;
+    bool ts_valid_[kFrames] = {};
+    GpuSegments gpu_seg_;
+    void GpuPassMark(GpuPass p, uint64_t target, uint32_t w, uint32_t h) {
+        if (!ts_on_) return;
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        uint32_t i = gpu_seg_.Mark(slot, p, target, w, h);
+        if (i != GpuSegments::kNone) ctx_->End(ts_query_[slot][i].Get());
+    }
+    void GpuPassEnd() {
+        if (!ts_on_) return;
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        uint32_t i = gpu_seg_.Close(slot);
+        if (i == GpuSegments::kNone) {
+            ctx_->End(ts_disjoint_[slot].Get());
+            return;
+        }
+        ctx_->End(ts_query_[slot][i].Get());
+        ctx_->End(ts_disjoint_[slot].Get());
+        ts_valid_[slot] = true;
+    }
+    // the slot's frame is done: its passes into the averages; then the slot starts the frame now recording
+    void GpuFrameBegin() {
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        if (ts_valid_[slot]) {
+            ts_valid_[slot] = false;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            uint64_t ticks[GpuSegments::kStamps];
+            uint32_t n = gpu_seg_.Stamps(slot);
+            bool ok = ctx_->GetData(ts_disjoint_[slot].Get(), &dj, sizeof(dj), 0) == S_OK && !dj.Disjoint && dj.Frequency;
+            for (uint32_t i = 0; ok && i < n; i++) {
+                ok = ctx_->GetData(ts_query_[slot][i].Get(), &ticks[i], sizeof(uint64_t), 0) == S_OK;
+            }
+            if (ok) gpu_seg_.Collect(slot, ticks, 1000.0 / double(dj.Frequency));
+        }
+        ts_on_ = ts_ready_ && PerfActive();
+        if (ts_on_) {
+            gpu_seg_.BeginFrame(slot);
+            ctx_->Begin(ts_disjoint_[slot].Get());
+        }
+    }
     bool started_ = false;  // Init went through
     bool present_failed_ = false;  // logged once
     std::atomic<bool> lost_{false};
@@ -764,6 +883,22 @@ private:
     Ring data_;    // indices and vertex bytes
     Ring consts_;  // constant buffers
     ComPtr<ID3D11ShaderResourceView> vertices_view_;  // the data ring, raw, at the vertex bytes' slot
+    ComPtr<ID3D11Buffer> static_data_;                // DEFAULT VRAM cache for watched static geometry
+    ComPtr<ID3D11ShaderResourceView> static_vertices_view_;
+    uint32_t static_at_ = 0;
+    uint64_t static_epoch_ = 1;
+    std::vector<uint8_t> static_idx_tmp_;
+    uint32_t UploadStatic(const void* src, uint32_t bytes, uint32_t align) {
+        uint32_t at = (static_at_ + align - 1) & ~(align - 1);
+        if (at + bytes > kStaticData) {
+            at = 0;
+            static_epoch_++;
+        }
+        D3D11_BOX box{at, 0, 0, at + bytes, 1, 1};
+        ctx_->UpdateSubresource(static_data_.Get(), 0, &box, src, 0, 0);
+        static_at_ = at + bytes;
+        return at;
+    }
 
     std::unordered_map<uint64_t, Target> targets_;
     // a clear of a target's EDRAM range, held until the target is next drawn to, read or cleared
@@ -788,10 +923,15 @@ private:
     std::unordered_map<uint32_t, CpuRead> cpu_reads_;  // by address
     std::unordered_map<const Variant*, ComPtr<ID3D11VertexShader>> vertex_shaders_;
     std::unordered_map<const Variant*, ComPtr<ID3D11PixelShader>> pixel_shaders_;
+    const Variant* last_vs_variant_ = nullptr;
+    ID3D11VertexShader* last_vs_ = nullptr;
+    const Variant* last_ps_variant_ = nullptr;
+    ID3D11PixelShader* last_ps_ = nullptr;
     std::unordered_map<uint64_t, ComPtr<ID3D11BlendState>> blend_states_;
     std::unordered_map<uint64_t, ComPtr<ID3D11DepthStencilState>> depth_states_;
     std::unordered_map<uint64_t, ComPtr<ID3D11RasterizerState>> raster_states_;
     std::unordered_map<uint64_t, ComPtr<ID3D11SamplerState>> samplers_;
+    std::unordered_map<uint32_t, bool> resolve_support_;
     ComPtr<ID3D11VertexShader> pass_vs_;
     ComPtr<ID3D11PixelShader> pass_ps_[size_t(Pass::Count)];
     ComPtr<ID3D11SamplerState> linear_;
@@ -821,12 +961,49 @@ private:
         ID3D11VertexShader* vs = nullptr;
         ID3D11PixelShader* ps = nullptr;
         D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-        uint32_t index_offset = UINT32_MAX;
+        ID3D11Buffer* index_buf = nullptr;
+        uint32_t index_bind[2] = {UINT32_MAX, 0};  // offset and DXGI_FORMAT
+        ID3D11ShaderResourceView* vertex_srv = nullptr;
         uint32_t cb[2][kCbCount][2] = {};  // per stage and slot: offset and size, 0 none
         ID3D11ShaderResourceView* views[2][kPsTextures] = {};
+        uint32_t views_set[2] = {};  // slots [0..views_set[side]) known to match views[side] on ctx_
         ID3D11SamplerState* samplers[2][kDxbcSamplers] = {};
+        uint32_t samplers_set[2] = {};  // slots [0..samplers_set[side]) known to match samplers[side] on ctx_
         bool valid = false;
     } binds_;
+    // 1-deep target resolution cache for BindTargets, cleared on DropTargets and EnsureTarget realloc/creation
+    struct TargetCache {
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t surface_info = 0;
+        uint32_t color_info[4] = {};
+        uint32_t color_mask = 0;
+        uint32_t ps_exports = 0;
+        uint32_t depth_info = 0;
+        bool depth_on = false;
+        bool valid = false;
+        Bound bound;
+        ID3D11RenderTargetView* rtv[4] = {};
+        ID3D11DepthStencilView* dsv = nullptr;
+    } target_cache_;
+    // 1-deep texture decode/lookup cache per stage, invalidated when resolves/packs/frame_textures change
+    struct TexStageCache {
+        const ShaderInfo* info = nullptr;
+        uint32_t aniso = 0;
+        uint32_t sampler_count = 0;
+        uint64_t gen = 0;
+        uint8_t raw_fetch[kPsTextures][24] = {};
+        ID3D11ShaderResourceView* views[kPsTextures] = {};
+        ID3D11SamplerState* samplers[kDxbcSamplers] = {};
+        uint32_t swizzles[kPsTextures] = {};
+        ResolveShift resolves;
+    } tex_cache_[2];
+    uint64_t tex_cache_gen_ = 1;
+    // raw big-endian bool/loop constants of the last kCbFlow upload
+    uint8_t flow_bools_[32] = {};
+    uint8_t flow_loops_[128] = {};
+    uint32_t flow_offset_ = 0;
+    uint64_t flow_epoch_ = 0;
     // true where now differs from what the last draw set, which keeps it
     template <class T>
     bool Latch(T& last, const T& now) {
@@ -847,6 +1024,7 @@ private:
         uint64_t epoch = 0;
     };
     Held held_[kCbCount][2];
+    ResolveShift draw_resolves_[2];  // BindTextures' resolves, vertex then pixel
     // per draw scratch, kept to save allocations
     std::vector<uint32_t> index_src_;
     std::vector<uint32_t> index_out_;
@@ -872,6 +1050,7 @@ D3D11Backend::~D3D11Backend() {
         swap_.Reset();
         ctx_->Flush();
     }
+    if (fence_event_) CloseHandle(fence_event_);
 }
 
 bool D3D11Backend::Init(uint32_t width, uint32_t height) {
@@ -936,7 +1115,10 @@ bool D3D11Backend::CreateDevice() {
         LOGE("D3D11: the driver lacks constant buffer offsets or no overwrite maps");
         return false;
     }
-    if (fences) latency_fence_ = std::make_shared<FenceWaiter>(fence_);
+    if (fences) {
+        fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        latency_fence_ = std::make_shared<FenceWaiter>(fence_);
+    }
     ComPtr<IDXGIFactory5> f5;
     BOOL tear = FALSE;
     if (SUCCEEDED(factory_.As(&f5))) f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tear, sizeof(tear));
@@ -1099,6 +1281,14 @@ bool D3D11Backend::CreateRings() {
     raw.BufferEx.NumElements = kDataRing / 4;
     raw.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
     if (FAILED(dev_->CreateShaderResourceView(data_.buffer.Get(), &raw, &vertices_view_))) return false;
+    D3D11_BUFFER_DESC sd{};
+    sd.ByteWidth = kStaticData;
+    sd.Usage = D3D11_USAGE_DEFAULT;
+    sd.BindFlags = D3D11_BIND_INDEX_BUFFER | D3D11_BIND_SHADER_RESOURCE;
+    sd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    if (FAILED(dev_->CreateBuffer(&sd, nullptr, &static_data_))) return false;
+    raw.BufferEx.NumElements = kStaticData / 4;
+    if (FAILED(dev_->CreateShaderResourceView(static_data_.Get(), &raw, &static_vertices_view_))) return false;
     d.ByteWidth = kConstRing;
     d.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     d.MiscFlags = 0;
@@ -1111,11 +1301,24 @@ bool D3D11Backend::CreateRings() {
 }
 
 void D3D11Backend::CreateFrames() {
-    D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
-    for (auto& q : frame_done_) dev_->CreateQuery(&qd, &q);
+    if (!fence_ || !fence_event_) {
+        D3D11_QUERY_DESC qd{D3D11_QUERY_EVENT, 0};
+        for (auto& q : frame_done_) dev_->CreateQuery(&qd, &q);
+    }
+    {
+        D3D11_QUERY_DESC dq{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+        D3D11_QUERY_DESC tq{D3D11_QUERY_TIMESTAMP, 0};
+        bool ok = true;
+        for (uint32_t f = 0; f < kFrames && ok; f++) {
+            ok = SUCCEEDED(dev_->CreateQuery(&dq, &ts_disjoint_[f]));
+            for (uint32_t i = 0; i < GpuSegments::kStamps && ok; i++) ok = SUCCEEDED(dev_->CreateQuery(&tq, &ts_query_[f][i]));
+        }
+        ts_ready_ = ok;
+    }
     D3D11_SAMPLER_DESC ls{};
     ls.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     ls.AddressU = ls.AddressV = ls.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    ls.ComparisonFunc = D3D11_COMPARISON_NEVER;
     ls.MaxLOD = D3D11_FLOAT32_MAX;
     dev_->CreateSamplerState(&ls, &linear_);
     D3D11_RASTERIZER_DESC rd{};
@@ -1139,38 +1342,55 @@ void D3D11Backend::CreateFrames() {
 
 // the GPU past the frame that last used slot f
 void D3D11Backend::WaitFrame(uint32_t f) {
+    if (fence_ && fence_event_) {
+        uint64_t want = frame_fence_[f];
+        if (!want || fence_->GetCompletedValue() >= want) return;
+        if (SUCCEEDED(fence_->SetEventOnCompletion(want, fence_event_))) {
+            WaitForSingleObject(fence_event_, INFINITE);
+        }
+        return;
+    }
     if (!frame_issued_[f]) return;
-    while (ctx_->GetData(frame_done_[f].Get(), nullptr, 0, 0) == S_FALSE) std::this_thread::yield();
+    if (ctx_->GetData(frame_done_[f].Get(), nullptr, 0, 0) == S_FALSE) {
+        while (ctx_->GetData(frame_done_[f].Get(), nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
+            std::this_thread::yield();
+        }
+    }
     frame_issued_[f] = false;
 }
 
-// room for size bytes, the ring discarded and started over when they no longer fit
+// ensures room for size bytes before a draw uploads; discards when full, leaving Map() lazy until Upload() writes
 void D3D11Backend::Reserve(Ring& ring, uint32_t size) {
-    if (ring.map && ring.at + size <= ring.size) return;
-    if (ring.map) ctx_->Unmap(ring.buffer.Get(), 0);
-    bool fits = ring.at + size <= ring.size;
-    D3D11_MAPPED_SUBRESOURCE m{};
-    if (FAILED(ctx_->Map(ring.buffer.Get(), 0, fits ? D3D11_MAP_WRITE_NO_OVERWRITE : D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+    if (uint64_t(ring.at) + size <= ring.size) return;
+    if (ring.map) {
+        ctx_->Unmap(ring.buffer.Get(), 0);
         ring.map = nullptr;
-        return;
     }
+    D3D11_MAPPED_SUBRESOURCE m{};
+    if (FAILED(ctx_->Map(ring.buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
     ring.map = static_cast<uint8_t*>(m.pData);
-    if (fits) return;
     ring.at = 0;
     ring.epoch++;
     if (&ring == &data_) upload_epoch_++;
 }
 
 Alloc D3D11Backend::Upload(Ring& ring, uint32_t size, uint32_t align) {
+    if (size > ring.size) return {0, nullptr};
     uint32_t at = (ring.at + align - 1) & ~(align - 1);
-    if (!ring.map || at + size > ring.size) {
+    if (uint64_t(at) + size > ring.size) {
         ring.at = at;
         Reserve(ring, size);
         at = ring.at;
+    } else if (!ring.map) {
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if (SUCCEEDED(ctx_->Map(ring.buffer.Get(), 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m))) {
+            ring.map = static_cast<uint8_t*>(m.pData);
+        }
     }
+    if (!ring.map) return {0, nullptr};
     ring.at = at + size;
     g_perf.upload_bytes += size;
-    return {at, ring.map ? ring.map + at : nullptr};
+    return {at, ring.map + at};
 }
 
 // the rings go to the GPU before anything draws from them
@@ -1189,6 +1409,7 @@ Target* D3D11Backend::EnsureTarget(const Edram& sf, bool depth, uint32_t width, 
     uint64_t map_key = TargetMapKey(sf.base, sf.format, sf.samples, depth, width, 0);
     Target& t = targets_[map_key];
     if (t.tex && t.height >= height) return &t;
+    target_cache_.valid = false;
     Target old = std::move(t);
     t = {};
     t.depth = depth;
@@ -1278,6 +1499,7 @@ uint32_t D3D11Backend::Samples(uint32_t want) {
 void D3D11Backend::DropTargets() {
     targets_.clear();
     span_clears_.clear();
+    target_cache_.valid = false;
     cap_rt_ = nullptr;
     last_scene_ds_ = nullptr;
     ctx_->OMSetRenderTargets(0, nullptr, nullptr);
@@ -1373,6 +1595,7 @@ void D3D11Backend::ClearSpan(const Target& cleared, uint32_t flags, const float 
 }
 
 void D3D11Backend::ApplySpanClear(Target& t) {
+    if (span_clears_.empty()) return;
     auto held = span_clears_.find(&t);
     if (held == span_clears_.end()) return;
     SpanClear c = held->second;
@@ -1418,19 +1641,25 @@ Variant* D3D11Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
 }
 
 ID3D11VertexShader* D3D11Backend::VertexShader(const Variant& v) {
+    if (last_vs_variant_ == &v) return last_vs_;
     auto [it, added] = vertex_shaders_.try_emplace(&v);
     if (added && FAILED(dev_->CreateVertexShader(v.dxbc.data(), v.dxbc.size(), nullptr, &it->second))) {
         LOGE("D3D11: vertex shader failed");
     }
-    return it->second.Get();
+    last_vs_variant_ = &v;
+    last_vs_ = it->second.Get();
+    return last_vs_;
 }
 
 ID3D11PixelShader* D3D11Backend::PixelShader(const Variant& v) {
+    if (last_ps_variant_ == &v) return last_ps_;
     auto [it, added] = pixel_shaders_.try_emplace(&v);
     if (added && FAILED(dev_->CreatePixelShader(v.dxbc.data(), v.dxbc.size(), nullptr, &it->second))) {
         LOGE("D3D11: pixel shader failed");
     }
-    return it->second.Get();
+    last_ps_variant_ = &v;
+    last_ps_ = it->second.Get();
+    return last_ps_;
 }
 
 ID3D11BlendState* D3D11Backend::BlendState(const StateKey& k) {
@@ -1510,11 +1739,11 @@ ID3D11DepthStencilState* D3D11Backend::DepthState(const StateKey& k) {
 // PA_SU_SC_MODE_CNTL: cull front 0, back 1, clockwise front 2, polygon mode 3, front type 5, offsets 11 and 12,
 // multisample 15
 ID3D11RasterizerState* D3D11Backend::RasterState(const StateKey& k) {
-    if (last_raster_ && last_raster_key_.su_mode == k.su_mode &&
+    if (last_raster_ && last_raster_key_.su_mode == k.su_mode && last_raster_key_.depth_float24 == k.depth_float24 &&
         std::memcmp(last_raster_key_.poly_offset, k.poly_offset, sizeof(k.poly_offset)) == 0) {
         return last_raster_;
     }
-    uint64_t key = Hash64(k.poly_offset, sizeof(k.poly_offset), k.su_mode);
+    uint64_t key = Hash64(k.poly_offset, sizeof(k.poly_offset), uint64_t(k.su_mode) | uint64_t(k.depth_float24) << 32);
     auto& state = raster_states_[key];
     if (state) {
         last_raster_key_ = k;
@@ -1526,9 +1755,17 @@ ID3D11RasterizerState* D3D11Backend::RasterState(const StateKey& k) {
     d.FillMode = Bits(m, 3, 2) && Bits(m, 5, 3) == 1 ? D3D11_FILL_WIREFRAME : D3D11_FILL_SOLID;
     d.CullMode = Bits(m, 0, 1) ? D3D11_CULL_FRONT : (Bits(m, 1, 1) ? D3D11_CULL_BACK : D3D11_CULL_NONE);
     d.FrontCounterClockwise = !Bits(m, 2, 1);
-    if (Bits(m, 11, 2)) {
-        // the console's offset is in 24 bit depth units; negated for reversed depth
-        d.DepthBias = -int32_t(k.poly_offset[1] * 16777216.0f);
+    bool poly_front = Bits(m, 11, 1) && !Bits(m, 0, 1);
+    bool poly_back = Bits(m, 12, 1) && !Bits(m, 1, 1);
+    if (poly_front || poly_back) {
+        // Round non-zero guest polygon offsets up to host D32_FLOAT ULPs (D24FS8 in multiples of 8); negated for reversed depth
+        constexpr float kUnorm24 = float((1u << 24) - 1);
+        constexpr float kFloat24 = float(1u << 21);  // (1 << (21 + 3)) / 8
+        float mag = std::fabs(k.poly_offset[1]);
+        int32_t bias = int32_t(std::ceil(mag * (k.depth_float24 ? kFloat24 : kUnorm24)));
+        if (k.depth_float24) bias <<= 3;
+        if (k.poly_offset[1] < 0.0f) bias = -bias;
+        d.DepthBias = -bias;
         d.SlopeScaledDepthBias = -k.poly_offset[0];
     }
     d.DepthClipEnable = TRUE;
@@ -1601,7 +1838,7 @@ Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const Texture
     bool blocks = xenos::Info(t.format).block > 1 && resolved->second.copied != int32_t(t.format);
     bool cube = b.dimension == uint8_t(xenos::Dimension::Cube);
     bool stacked = StackedFetch(b, t);
-    bool fits = resolved->second.faces == 6 ? cube
+    bool fits = resolved->second.cube ? cube
               : resolved->second.faces > 1 ? (stacked || b.dimension <= 1)
                                            : (b.dimension <= 1 || FlatFetch(b, t));
     return fits && !blocks ? &resolved->second : nullptr;
@@ -1609,9 +1846,13 @@ Resolved* D3D11Backend::FindResolved(const xenos::TextureFetch& t, const Texture
 
 // the view a fetch reads, null where the host holds no texture or not of the dimension the fetch reads, which reads
 // zero
-ID3D11ShaderResourceView* D3D11Backend::TextureView(const TextureBinding& b, const uint32_t fetch[6]) {
-    xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+ID3D11ShaderResourceView* D3D11Backend::TextureView(const TextureBinding& b, const uint32_t fetch[6],
+                                                    const xenos::TextureFetch& t, float& shift) {
+    shift = 0;
     if (Resolved* r = FindResolved(t, b)) {
+        // host texel i holds title position i / s, the console's texel i title position i;
+        // depth resolves (shadow maps, scene depth) stay at full host resolution for PCF and depth reads
+        shift = (r->faces > 1 || r->depth) ? 0 : (r->scale - 1) / 2;
         return (r->faces > 1 && StackedFetch(b, t) && r->array_srv) ? r->array_srv.Get() : r->srv.Get();
     }
     Texture* tex = FrameTexture(fetch, t);
@@ -1731,7 +1972,10 @@ void D3D11Backend::LatchPackImage(Texture& tex) {
         it = pack_textures_.try_emplace(tex.pack_key).first;
         CreatePackTexture(it->second, img);
     }
-    if (it->second.res) tex.swap = &it->second;
+    if (it->second.res) {
+        tex.swap = &it->second;
+        tex_cache_gen_++;
+    }
     tex.pack_key = 0;
 }
 
@@ -1754,6 +1998,7 @@ void D3D11Backend::CreatePackTexture(Texture& r, const texturedumper::Image& img
 // of its old copy before it draws
 void D3D11Backend::ReleasePackTextures() {
     pack_textures_.clear();
+    tex_cache_gen_++;
     Unbind();
 }
 
@@ -1848,16 +2093,15 @@ void D3D11Backend::UploadTexture(Texture& tex, const xenos::TextureFetch& t) {
 }
 
 // the fetch constant's filters, overridden by the instruction's where it sets them
-ID3D11SamplerState* D3D11Backend::Sampler(const TextureBinding& b, const uint32_t fetch[6]) {
-    xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+D3D11_SAMPLER_DESC D3D11Backend::SamplerDesc(const TextureBinding& b, const uint32_t fetch[6],
+                                             const xenos::TextureFetch& t, uint32_t aniso_level) const {
     uint32_t mag = b.mag != kFilterFromFetch ? b.mag : t.mag_filter;
     uint32_t min = b.min != kFilterFromFetch ? b.min : t.min_filter;
     uint32_t mip = b.mip != kFilterFromFetch ? b.mip : t.mip_filter;
     // the setting, on linear mipped textures only: depth maps and resolves keep their own filter
     bool mipped = t.mip_base && t.mip_max && mip != 2;
     // 0 off, else 2 to 16 as a level of 2 to 5
-    uint32_t level = std::min<uint32_t>(std::bit_width(std::max(app::Get().aniso, 1u)), 5);
-    uint32_t aniso = (min & 1) && mipped ? level : 0;
+    uint32_t aniso = (min & 1) && mipped ? aniso_level : 0;
     D3D11_SAMPLER_DESC d{};
     if (aniso > 1) {
         d.Filter = D3D11_FILTER_ANISOTROPIC;
@@ -1875,9 +2119,14 @@ ID3D11SamplerState* D3D11Backend::Sampler(const TextureBinding& b, const uint32_
     const float(&border)[4] = kBorders[fetch[5] & 3];
     std::copy(std::begin(border), std::end(border), d.BorderColor);
     d.MipLODBias = t.lod_bias / 32.0f;
+    d.ComparisonFunc = D3D11_COMPARISON_NEVER;
     d.MinLOD = float(t.mip_min);
     // the base map filter samples level mip_min alone
     d.MaxLOD = mip == 2 ? float(t.mip_min) + 0.25f : float(t.mip_max);
+    return d;
+}
+
+ID3D11SamplerState* D3D11Backend::Sampler(const D3D11_SAMPLER_DESC& d) {
     auto& state = samplers_[Hash64(&d, sizeof(d))];
     if (!state) dev_->CreateSamplerState(&d, &state);
     return state.Get();
@@ -1887,37 +2136,80 @@ ID3D11SamplerState* D3D11Backend::Sampler(const TextureBinding& b, const uint32_
 void D3D11Backend::BindTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots) {
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
     uint32_t used = std::min<uint32_t>(uint32_t(info.textures.size()), slots);
-    ID3D11ShaderResourceView* views[kPsTextures] = {};
-    ID3D11SamplerState* samplers[kDxbcSamplers] = {};
-    uint32_t swizzles[kPsTextures] = {};
-    for (uint32_t i = 0; i < used; i++) {
-        const TextureBinding& b = info.textures[i];
-        uint32_t fetch[6];
-        ReadFetch(s, b.fetch, fetch);
-        views[i] = TextureView(b, fetch);
-        swizzles[i] = Swizzle(xenos::DecodeTextureFetch(fetch));
-        uint32_t slot = i < info.sampler_slots.size() ? info.sampler_slots[i] : i;
-        if (slot < kDxbcSamplers && !samplers[slot]) samplers[slot] = Sampler(b, fetch);
+    if (!used) {
+        draw_resolves_[side] = {};
+        return;
     }
-    Binds& last = binds_;
-    if (!last.valid || std::memcmp(last.views[side], views, sizeof(views)) != 0) {
-        std::memcpy(last.views[side], views, sizeof(views));
-        if (side == 0) {
-            ctx_->VSSetShaderResources(0, kVsTextures, views);
-        } else {
-            ctx_->PSSetShaderResources(0, kPsTextures, views);
+    uint32_t aniso_level = std::min<uint32_t>(std::bit_width(std::max(app::Get().aniso, 1u)), 5);
+    TexStageCache& cache = tex_cache_[side];
+    bool hit = cache.gen == tex_cache_gen_ && cache.info == &info && cache.aniso == aniso_level;
+    if (hit) {
+        for (uint32_t i = 0; i < used; i++) {
+            if (std::memcmp(cache.raw_fetch[i], s.fetch + info.textures[i].fetch * 24, 24) != 0) {
+                hit = false;
+                break;
+            }
         }
     }
-    if (!last.valid || std::memcmp(last.samplers[side], samplers, sizeof(samplers)) != 0) {
-        std::memcpy(last.samplers[side], samplers, sizeof(samplers));
+    if (!hit) {
+        uint64_t gen = tex_cache_gen_;
+        std::fill_n(cache.samplers, kDxbcSamplers, nullptr);
+        std::fill_n(cache.swizzles, kPsTextures, 0u);
+        cache.sampler_count = 0;
+        cache.resolves = {};
+        for (uint32_t i = 0; i < used; i++) {
+            const TextureBinding& b = info.textures[i];
+            const uint8_t* raw = s.fetch + b.fetch * 24;
+            std::memcpy(cache.raw_fetch[i], raw, 24);
+            uint32_t fetch[6];
+            for (uint32_t k = 0; k < 6; k++) fetch[k] = Be32(raw + k * 4);
+            xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
+            float shift = 0;
+            cache.views[i] = TextureView(b, fetch, t, shift);
+            cache.swizzles[i] = Swizzle(t);
+            D3D11_SAMPLER_DESC d = SamplerDesc(b, fetch, t, aniso_level);
+            uint32_t slot = i < info.sampler_slots.size() ? info.sampler_slots[i] : i;
+            if (slot < kDxbcSamplers) {
+                cache.sampler_count = std::max(cache.sampler_count, slot + 1);
+                if (!cache.samplers[slot]) cache.samplers[slot] = Sampler(d);
+            }
+            if (cache.views[i] && shift > 0) {
+                bool point = D3D11_DECODE_MIN_FILTER(d.Filter) == D3D11_FILTER_TYPE_POINT &&
+                             D3D11_DECODE_MAG_FILTER(d.Filter) == D3D11_FILTER_TYPE_POINT;
+                cache.resolves.slots |= 1u << i;
+                if (point) cache.resolves.point |= 1u << i;
+                cache.resolves.shift = shift;
+            }
+        }
+        cache.info = &info;
+        cache.aniso = aniso_level;
+        cache.gen = gen;
+    }
+    draw_resolves_[side] = cache.resolves;
+    Binds& last = binds_;
+    if (last.views_set[side] < used ||
+        std::memcmp(last.views[side], cache.views, used * sizeof(cache.views[0])) != 0) {
+        std::memcpy(last.views[side], cache.views, used * sizeof(cache.views[0]));
+        last.views_set[side] = std::max(last.views_set[side], used);
         if (side == 0) {
-            ctx_->VSSetSamplers(0, kDxbcSamplers, samplers);
+            ctx_->VSSetShaderResources(0, used, cache.views);
         } else {
-            ctx_->PSSetSamplers(0, kDxbcSamplers, samplers);
+            ctx_->PSSetShaderResources(0, used, cache.views);
+        }
+    }
+    if (cache.sampler_count > 0 &&
+        (last.samplers_set[side] < cache.sampler_count ||
+         std::memcmp(last.samplers[side], cache.samplers, cache.sampler_count * sizeof(cache.samplers[0])) != 0)) {
+        std::memcpy(last.samplers[side], cache.samplers, cache.sampler_count * sizeof(cache.samplers[0]));
+        last.samplers_set[side] = std::max(last.samplers_set[side], cache.sampler_count);
+        if (side == 0) {
+            ctx_->VSSetSamplers(0, cache.sampler_count, cache.samplers);
+        } else {
+            ctx_->PSSetSamplers(0, cache.sampler_count, cache.samplers);
         }
     }
     // every draw: a ring discard loses the bytes the bound offset held, and BindBuffer uploads them again
-    BindBuffer(side == 0 ? 1 : 2, kCbSwizzles, swizzles, sizeof(swizzles));
+    BindBuffer(side == 0 ? 1 : 2, kCbSwizzles, cache.swizzles, sizeof(cache.swizzles));
 }
 
 // Draws
@@ -1930,21 +2222,45 @@ void D3D11Backend::FillKeyStates(const State& s, float scale, StateKey& k) const
     uint32_t sr = s.Reg(kRbStencilRefMask);
     if (Bits(k.depth_control, 0, 1)) k.stencil = Bits(sr, 8, 8) | Bits(sr, 16, 8) << 8;
     k.su_mode = s.Reg(kPaSuScModeCntl) & 0x9FFF;
-    if (Bits(k.su_mode, 11, 2)) {
+    bool poly_front = Bits(k.su_mode, 11, 1) && !Bits(k.su_mode, 0, 1);
+    bool poly_back = Bits(k.su_mode, 12, 1) && !Bits(k.su_mode, 1, 1);
+    if (poly_front || poly_back) {
+        uint32_t reg = poly_front ? kPaSuPolyOffsetFrontScale : kPaSuPolyOffsetFrontScale + 2;
         // the console's slope is per sixteenth of a guest pixel, the host's per host pixel
-        k.poly_offset[0] = s.RegF(kPaSuPolyOffsetFrontScale) / 16 * scale;
-        k.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
+        k.poly_offset[0] = s.RegF(reg) / 16 * scale;
+        k.poly_offset[1] = s.RegF(reg + 1);
+        k.depth_float24 = Bits(s.Reg(kRbDepthInfo), 16, 1);
     }
 }
 
 // the colour targets the pixel shader writes and the mask lets through, and the depth target when tested
 bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k, Bound& b) {
+    uint32_t width = TargetWidth(s);
     uint32_t height = TargetHeight(s);
+    uint32_t surface_info = s.Reg(kRbSurfaceInfo);
+    uint32_t color_mask = s.Reg(kRbColorMask);
+    uint32_t ps_exports = ps.exports & 0xFu;
+    bool depth_on = Bits(s.Reg(kRbDepthControl), 0, 3) != 0;
+    uint32_t depth_info = depth_on ? s.Reg(kRbDepthInfo) : 0u;
+    uint32_t color_info[4];
+    for (uint32_t i = 0; i < 4; i++) color_info[i] = ColorInfo(s, i);
+    if (target_cache_.valid && span_clears_.empty() && target_cache_.width == width &&
+        target_cache_.height == height && target_cache_.surface_info == surface_info &&
+        target_cache_.color_mask == color_mask && target_cache_.ps_exports == ps_exports &&
+        target_cache_.depth_on == depth_on && target_cache_.depth_info == depth_info &&
+        std::memcmp(target_cache_.color_info, color_info, sizeof(color_info)) == 0) {
+        b = target_cache_.bound;
+        bool views = Latch(binds_.rtv, target_cache_.rtv);
+        if (Latch(binds_.dsv, target_cache_.dsv) || views) {
+            ctx_->OMSetRenderTargets(4, target_cache_.rtv, target_cache_.dsv);
+        }
+        return true;
+    }
     ID3D11RenderTargetView* rtv[4] = {};
     uint32_t count = 0;
-    b = {TargetWidth(s), height, scale_};
+    b = {width, height, scale_};
     for (uint32_t i = 0; i < 4; i++) {
-        if (!(ps.exports >> i & 1) || !Bits(s.Reg(kRbColorMask), 4 * i, 4)) continue;
+        if (!(ps_exports >> i & 1) || !Bits(color_mask, 4 * i, 4)) continue;
         Target* t = ColorTarget(s, i, height);
         if (!t) continue;
         ApplySpanClear(*t);
@@ -1953,7 +2269,7 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
         count = i + 1;
     }
     Target* ds = nullptr;
-    if (Bits(s.Reg(kRbDepthControl), 0, 3)) {
+    if (depth_on) {
         ds = DepthTarget(s, height);
         if (ds) ApplySpanClear(*ds);
     }
@@ -1961,40 +2277,89 @@ bool D3D11Backend::BindTargets(const State& s, const ShaderInfo& ps, StateKey& k
     b.ds = ds;
     b.scale = b.rt ? b.rt->scale : ds->scale;
     ID3D11DepthStencilView* dsv = ds ? ds->dsv.Get() : nullptr;
+    target_cache_.width = width;
+    target_cache_.height = height;
+    target_cache_.surface_info = surface_info;
+    std::memcpy(target_cache_.color_info, color_info, sizeof(color_info));
+    target_cache_.color_mask = color_mask;
+    target_cache_.ps_exports = ps_exports;
+    target_cache_.depth_info = depth_info;
+    target_cache_.depth_on = depth_on;
+    target_cache_.bound = b;
+    std::memcpy(target_cache_.rtv, rtv, sizeof(rtv));
+    target_cache_.dsv = dsv;
+    target_cache_.valid = true;
     bool views = Latch(binds_.rtv, rtv);
     if (Latch(binds_.dsv, dsv) || views) ctx_->OMSetRenderTargets(4, rtv, dsv);
     return true;
 }
 
-// the title's indices straight into the data ring, byte order fixed
+// the title's indices straight into the static VRAM cache (when watched) or data ring, byte order fixed
 bool D3D11Backend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32_t& max) {
     uint32_t format = uint32_t(a.index32) | a.index_endian << 1;
+    DXGI_FORMAT idx_fmt = a.index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
     KeptIndices& kept = kept_indices_[KeptSlot(a.indices, a.count, format)];
-    bool same = kept.epoch == upload_epoch_ && kept.data == a.indices && kept.count == a.count &&
-                kept.format == format;
+    bool match = kept.data == a.indices && kept.count == a.count && kept.format == format;
+    bool held = match && kept.static_epoch == static_epoch_ && UnwrittenRange(kept);
+    bool same = match && kept.epoch == upload_epoch_;
+    ID3D11Buffer* buf = data_.buffer.Get();
     uint32_t offset = kept.offset;
-    if (a.fenced && same) {
+    if (a.fenced && held) {
+        g_perf.idx_hits++;
+        min = kept.min;
+        max = kept.max;
+        buf = static_data_.Get();
+        offset = kept.static_offset;
+    } else if (a.fenced && same) {
         g_perf.idx_hits++;
         min = kept.min;
         max = kept.max;
     } else {
         g_perf.idx_misses++;
-        uint32_t bytes = a.count * 4;
+        uint32_t bytes = a.count * (a.index32 ? 4u : 2u);
         g_perf.idx_bytes += bytes;
-        Alloc ib = Upload(data_, bytes, 4);
-        if (!ib.cpu) return false;
-        auto* out = reinterpret_cast<uint32_t*>(ib.cpu);
+        uint32_t rewrites = match ? kept.rewrites : 0;
         xenos::Endian e = xenos::Endian(a.index_endian);
         bool swap16 = e == xenos::Endian::Swap8In16;  // of the swaps only 8 in 16 stays within a 16 bit index
-        IndexRange r = a.index32 ? CopyIndices32(a.indices, a.count, e, out)
-                                 : CopyIndices16(a.indices, a.count, swap16, out);
-        if (r.min > r.max) return false;
-        min = r.min;
-        max = r.max;
-        offset = ib.offset;
-        if (a.fenced) kept = {a.indices, a.count, format, upload_epoch_, offset, min, max};
+        bool try_static = a.fenced && bytes >= 64 && bytes <= (kStaticData >> 2) && rewrites < kRewritesWatched;
+        if (try_static) {
+            kept = {a.indices, a.count, format, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, rewrites};
+            WatchRange(kept, a.indices, bytes);
+        }
+        if (try_static && kept.watched) {
+            static_idx_tmp_.resize(bytes);
+            IndexRange r = a.index32
+                               ? CopyIndices32(a.indices, a.count, e, reinterpret_cast<uint32_t*>(static_idx_tmp_.data()))
+                               : CopyIndices16Native(a.indices, a.count, swap16,
+                                                     reinterpret_cast<uint16_t*>(static_idx_tmp_.data()));
+            if (r.min > r.max) return false;
+            min = r.min;
+            max = r.max;
+            uint32_t soff = UploadStatic(static_idx_tmp_.data(), bytes, a.index32 ? 4 : 2);
+            kept.static_epoch = static_epoch_;
+            kept.static_offset = soff;
+            kept.min = min;
+            kept.max = max;
+            buf = static_data_.Get();
+            offset = soff;
+        } else {
+            Alloc ib = Upload(data_, bytes, 4);
+            if (!ib.cpu) return false;
+            IndexRange r = a.index32
+                               ? CopyIndices32(a.indices, a.count, e, reinterpret_cast<uint32_t*>(ib.cpu))
+                               : CopyIndices16Native(a.indices, a.count, swap16, reinterpret_cast<uint16_t*>(ib.cpu));
+            if (r.min > r.max) return false;
+            min = r.min;
+            max = r.max;
+            offset = ib.offset;
+            if (a.fenced) {
+                kept = {a.indices, a.count, format, upload_epoch_, offset, min, max, 0, 0, false, 0, 0, 0, 0, rewrites};
+            }
+        }
     }
-    if (Latch(binds_.index_offset, offset)) ctx_->IASetIndexBuffer(data_.buffer.Get(), DXGI_FORMAT_R32_UINT, offset);
+    uint32_t ib_now[2] = {offset, uint32_t(idx_fmt)};
+    bool buf_chg = Latch(binds_.index_buf, buf);
+    if (Latch(binds_.index_bind, ib_now) || buf_chg) ctx_->IASetIndexBuffer(buf, idx_fmt, offset);
     return true;
 }
 
@@ -2064,51 +2429,140 @@ bool D3D11Backend::UploadIndices(const DrawArgs& a, D3D_PRIMITIVE_TOPOLOGY& topo
     Alloc ib = Upload(data_, bytes, 4);
     if (!ib.cpu) return false;
     std::memcpy(ib.cpu, list.data(), list.size() * 4);
-    if (Latch(binds_.index_offset, ib.offset)) {
-        ctx_->IASetIndexBuffer(data_.buffer.Get(), DXGI_FORMAT_R32_UINT, ib.offset);
+    uint32_t ib_now[2] = {ib.offset, uint32_t(DXGI_FORMAT_R32_UINT)};
+    ID3D11Buffer* buf = data_.buffer.Get();
+    bool buf_chg = Latch(binds_.index_buf, buf);
+    if (Latch(binds_.index_bind, ib_now) || buf_chg) {
+        ctx_->IASetIndexBuffer(buf, DXGI_FORMAT_R32_UINT, ib.offset);
     }
     return true;
 }
 
-// the vertices the draw reads, copied raw into the data ring; the vertex shader decodes them
+// the vertices the draw reads, copied raw into the static VRAM cache (when watched) or data ring
 void D3D11Backend::UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint32_t min, uint32_t max) {
     std::vector<VertexFetchConstant>& fetch = stream_consts_;
     fetch.assign(std::max<size_t>(vs.fetches.size(), 1), {});
-    auto& copied = stream_copies_;  // stream and stride to ring offset of vertex 0
+    auto& copied = stream_copies_;  // stream and stride to buffer offset of vertex 0
     copied.clear();
-    for (size_t k = 0; k < vs.fetches.size(); k++) {
-        const StreamFetch& sf = a.streams[k];
-        VertexFetchConstant c = sf.fetch;
-        c.format |= sf.endian << 8;
-        uint32_t stride = std::max(c.stride, 4u);
-        auto key = std::make_pair(sf.data, stride);
-        auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
-        if (it == copied.end()) {
-            // a shader computing its fetch indices may read any vertex of a stream
-            int64_t low = vs.fetch_anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
-            int64_t high = vs.fetch_anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
+    // Check if all unique streams in this draw can live in static_data_ (VRAM)
+    bool use_static = a.fenced && !vs.fetches.empty();
+    if (use_static) {
+        for (size_t k = 0; k < vs.fetches.size(); k++) {
+            const StreamFetch& sf = a.streams[k];
+            uint32_t stride = std::max(sf.fetch.stride, 4u);
+            bool anywhere = false;
+            for (size_t j = 0; j < vs.fetches.size(); j++) {
+                anywhere = anywhere || (vs.fetches[j].anywhere && a.streams[j].data == sf.data);
+            }
+            int64_t low = anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
+            int64_t high = anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
             uint64_t first = std::max<uint64_t>(uint64_t(low) * stride, sf.first);
             uint64_t end = std::min<uint64_t>(uint64_t(high) * stride, sf.size);
             uint64_t bytes = end > first ? end - first : 0;
-            KeptVertices& kept = kept_vertices_[KeptSlot(sf.data, first, end)];
-            bool same = kept.epoch == upload_epoch_ && kept.data == sf.data && kept.first == first &&
-                        kept.end == end;
-            if (a.fenced && same) {
-                g_perf.vtx_hits++;
-                copied.emplace_back(key, uint32_t(kept.offset - first));
-            } else {
-                g_perf.vtx_misses++;
-                g_perf.vtx_bytes += bytes;
-                Alloc v = Upload(data_, uint32_t(std::max<uint64_t>(bytes, 16)), 16);
-                if (a.fenced) kept = {sf.data, first, end, upload_epoch_, v.offset};
-                if (bytes && v.cpu) std::memcpy(v.cpu, sf.data + (first - sf.first), size_t(bytes));
-                copied.emplace_back(key, uint32_t(v.offset - first));
+            if (bytes < 64 || bytes > (kStaticData >> 2)) {
+                use_static = false;
+                break;
             }
-            it = copied.end() - 1;
+            KeptVertices& kept = kept_vertices_[KeptSlot(sf.data, first, end)];
+            bool match = kept.data == sf.data && kept.first == first && kept.end == end;
+            if (match && kept.rewrites >= kRewritesWatched) {
+                use_static = false;
+                break;
+            }
         }
-        c.address += it->second;
-        fetch[k] = c;
     }
+    if (use_static) {
+        for (size_t k = 0; k < vs.fetches.size(); k++) {
+            const StreamFetch& sf = a.streams[k];
+            VertexFetchConstant c = sf.fetch;
+            c.format |= sf.endian << 8;
+            uint32_t stride = std::max(c.stride, 4u);
+            auto key = std::make_pair(sf.data, stride);
+            auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& x) { return x.first == key; });
+            if (it == copied.end()) {
+                bool anywhere = false;
+                for (size_t j = 0; j < vs.fetches.size(); j++) {
+                    anywhere = anywhere || (vs.fetches[j].anywhere && a.streams[j].data == sf.data);
+                }
+                int64_t low = anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
+                int64_t high = anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
+                uint64_t first = std::max<uint64_t>(uint64_t(low) * stride, sf.first);
+                uint64_t end = std::min<uint64_t>(uint64_t(high) * stride, sf.size);
+                uint64_t bytes = end > first ? end - first : 0;
+                const uint8_t* from = sf.data + (first - sf.first);
+                KeptVertices& kept = kept_vertices_[KeptSlot(sf.data, first, end)];
+                bool match = kept.data == sf.data && kept.first == first && kept.end == end;
+                bool held = match && kept.static_epoch == static_epoch_ && UnwrittenRange(kept);
+                if (held) {
+                    g_perf.vtx_hits++;
+                    kept.rewrites = 0;
+                    copied.emplace_back(key, uint32_t(kept.static_offset - first));
+                } else {
+                    uint32_t rewrites = match ? kept.rewrites : 0;
+                    kept = {sf.data, first, end, 0, 0, 0, 0, false, 0, 0, 0, 0, rewrites};
+                    WatchRange(kept, from, bytes);
+                    if (!kept.watched) {
+                        use_static = false;
+                        copied.clear();
+                        break;
+                    }
+                    g_perf.vtx_misses++;
+                    g_perf.vtx_bytes += bytes;
+                    uint32_t soff = UploadStatic(from, uint32_t(bytes), 16);
+                    kept.static_epoch = static_epoch_;
+                    kept.static_offset = soff;
+                    copied.emplace_back(key, uint32_t(soff - first));
+                }
+                it = copied.end() - 1;
+            }
+            c.address += it->second;
+            fetch[k] = c;
+        }
+    }
+    if (!use_static) {
+        for (size_t k = 0; k < vs.fetches.size(); k++) {
+            const StreamFetch& sf = a.streams[k];
+            VertexFetchConstant c = sf.fetch;
+            c.format |= sf.endian << 8;
+            uint32_t stride = std::max(c.stride, 4u);
+            auto key = std::make_pair(sf.data, stride);
+            auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
+            if (it == copied.end()) {
+                // a fetch at an index the shader computed may read any vertex of its stream; the rest read the draw's
+                bool anywhere = false;
+                for (size_t j = 0; j < vs.fetches.size(); j++) {
+                    anywhere = anywhere || (vs.fetches[j].anywhere && a.streams[j].data == sf.data);
+                }
+                int64_t low = anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
+                int64_t high = anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
+                uint64_t first = std::max<uint64_t>(uint64_t(low) * stride, sf.first);
+                uint64_t end = std::min<uint64_t>(uint64_t(high) * stride, sf.size);
+                uint64_t bytes = end > first ? end - first : 0;
+                KeptVertices& kept = kept_vertices_[KeptSlot(sf.data, first, end)];
+                bool same = kept.epoch == upload_epoch_ && kept.data == sf.data && kept.first == first &&
+                            kept.end == end;
+                if (a.fenced && same) {
+                    g_perf.vtx_hits++;
+                    copied.emplace_back(key, uint32_t(kept.offset - first));
+                } else {
+                    g_perf.vtx_misses++;
+                    g_perf.vtx_bytes += bytes;
+                    Alloc v = Upload(data_, uint32_t(std::max<uint64_t>(bytes, 16)), 16);
+                    if (a.fenced && v.cpu) {
+                        uint32_t rewrites = (kept.data == sf.data && kept.first == first && kept.end == end) ? kept.rewrites : 0;
+                        kept = {sf.data, first, end, upload_epoch_, v.offset, 0, 0, false, 0, 0, 0, 0, rewrites};
+                    }
+                    if (bytes && v.cpu) std::memcpy(v.cpu, sf.data + (first - sf.first), size_t(bytes));
+                    copied.emplace_back(key, uint32_t(v.offset - first));
+                }
+                it = copied.end() - 1;
+            }
+            c.address += it->second;
+            fetch[k] = c;
+        }
+    }
+    ID3D11ShaderResourceView* vsrv = use_static ? static_vertices_view_.Get() : vertices_view_.Get();
+    if (Latch(binds_.vertex_srv, vsrv)) ctx_->VSSetShaderResources(kDxbcVertexSlot, 1, &vsrv);
     BindBuffer(1, kCbFetch, fetch.data(), uint32_t(fetch.size() * sizeof(VertexFetchConstant)));
 }
 
@@ -2183,12 +2637,34 @@ void D3D11Backend::BindFloats(ShaderStage stage, const uint8_t* be, const uint64
 // float, bool and loop constants come big endian from the title's banks: swapped as they go up
 void D3D11Backend::BindConstants(const State& s, const DrawConstants& c) {
     static const uint64_t kNone[2] = {};
-    BindFloats(ShaderStage::Vertex, s.consts, s.vs->info.constants);
-    BindFloats(ShaderStage::Pixel, s.consts + kConstBytes, s.ps ? s.ps->info.constants : kNone);
-    uint32_t flow[sizeof(FlowConstants) / 4];
-    for (uint32_t i = 0; i < 8; i++) flow[i] = Be32(s.bools + i * 4);
-    for (uint32_t i = 0; i < 32; i++) flow[8 + i] = Be32(s.loops + i * 4);
-    BindBuffer(3, kCbFlow, flow, sizeof(flow));
+    static const uint64_t kAll[2] = {~0ull, ~0ull};
+    bool full = ext_ && ext_->NeedsConstants();
+    BindFloats(ShaderStage::Vertex, s.consts, full ? kAll : s.vs->info.constants);
+    BindFloats(ShaderStage::Pixel, s.consts + kConstBytes, full ? kAll : (s.ps ? s.ps->info.constants : kNone));
+    static_assert(sizeof(FlowConstants) == sizeof(flow_bools_) + sizeof(flow_loops_));
+    constexpr uint32_t kFlowBytes = (sizeof(FlowConstants) + kCbAlign - 1) / kCbAlign * kCbAlign;
+    bool flow_same = flow_epoch_ == consts_.epoch &&
+                     std::memcmp(flow_bools_, s.bools, sizeof(flow_bools_)) == 0 &&
+                     std::memcmp(flow_loops_, s.loops, sizeof(flow_loops_)) == 0;
+    if (!flow_same) {
+        Alloc a = Upload(consts_, sizeof(FlowConstants), kCbAlign);
+        if (a.cpu) {
+            for (uint32_t i = 0; i < 8; i++) {
+                uint32_t v = Be32(s.bools + i * 4);
+                std::memcpy(a.cpu + i * 4, &v, 4);
+            }
+            for (uint32_t i = 0; i < 32; i++) {
+                uint32_t v = Be32(s.loops + i * 4);
+                std::memcpy(a.cpu + (8 + i) * 4, &v, 4);
+            }
+            std::memcpy(flow_bools_, s.bools, sizeof(flow_bools_));
+            std::memcpy(flow_loops_, s.loops, sizeof(flow_loops_));
+            flow_offset_ = a.offset;
+            flow_epoch_ = consts_.epoch;
+        }
+    }
+    SetConstantBuffer(ShaderStage::Vertex, kCbFlow, flow_offset_, kFlowBytes);
+    SetConstantBuffer(ShaderStage::Pixel, kCbFlow, flow_offset_, kFlowBytes);
     BindBuffer(3, kCbDraw, &c, sizeof(c));
 }
 
@@ -2242,6 +2718,9 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     // saving the last target drew passes over what this draw set
     if (cap_ && bound.rt && CapStep(bound.rt)) BindTargets(s, ps_info, k, bound);
     FillKeyStates(s, bound.scale, k);
+    GpuPassMark(bound.rt ? (bound.ds ? GpuPass::Scene : GpuPass::Color) : GpuPass::Shadow,
+                uint64_t(uintptr_t(bound.rt)) ^ uint64_t(uintptr_t(bound.ds)) * 31,
+                uint32_t(std::ceil(bound.w * bound.scale)), uint32_t(std::ceil(bound.h * bound.scale)));
     if (!bound.ds) k.depth_control = 0;
     // the draw's uploads fit before either ring starts over
     Reserve(data_, kDrawData);
@@ -2271,6 +2750,10 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
     DrawConstants c{};
     FillDrawConstants(s, bound.w, bound.h, bound.scale, c);
     c.base_vertex = a.base_vertex;
+    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
+    c.resolved_ps = draw_resolves_[1].slots;
+    c.resolve_shift = draw_resolves_[1].shift;
+    c.point_ps = tested ? 0 : draw_resolves_[1].point;
     if (ext_ && ext_->NeedsConstants()) ext_->Constants(nullptr, c.ext, nullptr, 0);
     {
         ScopedTimer const_timer(g_perf.const_ns, perf);
@@ -2303,6 +2786,7 @@ void D3D11Backend::Draw(const State& s, const DrawArgs& a) {
         last_scene_ds_ = bound.ds;
     }
     if (ext_ && ext_->PreHudPostProcess() && bound.rt) {
+        GpuPassMark(GpuPass::Post, 0, 0, 0);
         RunPreHudPostProcess(bound.rt);
     }
     if (cap_) {
@@ -2362,14 +2846,21 @@ void D3D11Backend::Clear(const State& s, uint32_t flags, const float color[4], f
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
 void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     ScopedTimer res_timer(g_perf.resolve_ns);
+    GpuPassMark(GpuPass::Resolve, 0, 0, 0);
     g_perf.resolves++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     if (src) ApplySpanClear(*src);
     const xenos::FormatInfo& fi = xenos::Info(xenos::TexFormat(r.dst_format));
     if (src && cap_) {
-        std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
-                     src->surface.base, r.dst_base, r.dst_format);
+        if (r.dst_faces > 1) {
+            std::fprintf(cap_, "%04u resolve %s %u to %08X format %u slice %u/%u\n", cap_i_,
+                         src->depth ? "depth" : "colour", src->surface.base, r.dst_base, r.dst_format, r.dst_face,
+                         r.dst_faces);
+        } else {
+            std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
+                         src->surface.base, r.dst_base, r.dst_format);
+        }
         std::fprintf(cap_, "     rect %d %d %d %d at %d %d bias %d clear %X colour %g %g %g %g z %g\n", r.rect.x1,
                      r.rect.y1, r.rect.x2, r.rect.y2, r.dst_x, r.dst_y, r.exp_bias, r.clear, r.clear_color[0],
                      r.clear_color[1], r.clear_color[2], r.clear_color[3], r.clear_z);
@@ -2381,8 +2872,17 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
+        DXGI_FORMAT resolve_fmt = fi.host;
+        if (!src->depth && src->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+            ColorFormat(src->surface.format) != src->fmt && fi.host == DXGI_FORMAT_R8G8B8A8_UNORM &&
+            cpu_reads_.find(r.dst_base) == cpu_reads_.end()) {
+            resolve_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        }
+        Resolved& dst =
+            EnsureResolved(ResolvedKey(r.dst_base, 0), resolve_fmt, w, h, src->scale, r.dst_faces, r.dst_cube);
         dst.copied = -1;
+        dst.depth = src->depth;
+        tex_cache_gen_++;
         if (dst.tex) {
             CopyResolve(*src, dst, r);
             if (src->depth && w >= guest_w_ && h >= guest_h_) last_resolved_depth_ = &dst;
@@ -2404,23 +2904,24 @@ void D3D11Backend::Resolve(const State& s, const ResolveArgs& r) {
     }
 }
 
-bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, float scale) {
-    return r.tex && r.format == format && r.width == w && r.height == h && r.faces == faces && r.scale == scale;
+bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, bool cube, float scale) {
+    return r.tex && r.format == format && r.width == w && r.height == h && r.faces == faces && r.cube == cube &&
+           r.scale == scale;
 }
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
 Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
-                                       uint32_t faces) {
-    constexpr size_t kSpares = 2;
+                                       uint32_t faces, bool cube) {
+    constexpr size_t kSpares = 8;
     scale = EdgeScale(scale, w, h);
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale)) return dst;
+    if (Fits(dst, format, w, h, faces, cube, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
         if (it->second.scale != scale) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale)) {
+        } else if (Fits(it->second, format, w, h, faces, cube, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -2435,6 +2936,7 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
+    dst.cube = cube;
     dst.scale = scale;
     D3D11_TEXTURE2D_DESC d{};
     d.Width = std::max(uint32_t(std::ceil(w * scale)), 1u);
@@ -2444,11 +2946,11 @@ Resolved& D3D11Backend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_
     d.Format = format;
     d.SampleDesc.Count = 1;
     d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    d.MiscFlags = faces == 6 ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
+    d.MiscFlags = cube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0;
     if (FAILED(dev_->CreateTexture2D(&d, nullptr, &dst.tex))) return dst;
     D3D11_SHADER_RESOURCE_VIEW_DESC sv{};
     sv.Format = format;
-    if (faces == 6) {
+    if (cube) {
         sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
         sv.TextureCube.MipLevels = 1;
     } else {
@@ -2487,6 +2989,7 @@ void D3D11Backend::DropResolved(uint32_t base) {
         return true;
     });
     std::erase_if(spare_resolved_, [&](auto& entry) { return uint32_t(entry.first) == base; });
+    tex_cache_gen_++;
     // a bound view may show the resolve
     Unbind();
 }
@@ -2515,6 +3018,8 @@ void D3D11Backend::Copy(const CopyArgs& c) {
     if (dr.x2 <= dr.x1 || dr.y2 <= dr.y1) dr = {0, 0, int32_t(dst.width), int32_t(dst.height)};
     Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height, from->second.scale);
     out.copied = int32_t(dst.format);
+    out.depth = false;
+    tex_cache_gen_++;
     if (out.tex) CopyResolved(resolved_[ResolvedKey(src.base, 0)], out, sr, dr);
 }
 
@@ -2530,9 +3035,11 @@ void D3D11Backend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, c
     c.opts[2] = 1;  // one tap
     c.opts[3] = 1;
     float ts = to.scale;
-    float dw = (dst.x2 - dst.x1) * ts;
-    float dh = (dst.y2 - dst.y1) * ts;
-    D3D11_VIEWPORT vp{dst.x1 * ts, dst.y1 * ts, dw, dh, 0, 1};
+    float x1 = std::floor(dst.x1 * ts);
+    float y1 = std::floor(dst.y1 * ts);
+    float x2 = std::ceil(dst.x2 * ts);
+    float y2 = std::ceil(dst.y2 * ts);
+    D3D11_VIEWPORT vp{x1, y1, x2 - x1, y2 - y1, 0, 1};
     RECT sc{0, 0, LONG(std::ceil(to.width * ts)), LONG(std::ceil(to.height * ts))};
     RunPass(Pass::Blit, to.rtv[0].Get(), from.srv.Get(), c, vp, sc);
 }
@@ -2589,7 +3096,35 @@ void D3D11Backend::LandCpuReads() {
     }
 }
 
+bool D3D11Backend::CanMsResolve(DXGI_FORMAT fmt) {
+    auto [it, added] = resolve_support_.try_emplace(uint32_t(fmt), false);
+    if (added) {
+        UINT sup = 0;
+        it->second = SUCCEEDED(dev_->CheckFormatSupport(fmt, &sup)) &&
+                     (sup & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE) != 0;
+    }
+    return it->second;
+}
+
 void D3D11Backend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r) {
+    if (!src.depth && r.exp_bias == 0 && !r.swap && r.dst_x == 0 && r.dst_y == 0 && r.rect.x1 == 0 && r.rect.y1 == 0 &&
+        r.rect.x2 == int32_t(src.width) && r.rect.y2 == int32_t(src.height) && dst.width == src.width &&
+        dst.height == src.height && src.scale == dst.scale) {
+        DXGI_FORMAT src_read_fmt =
+            (src.fmt != ColorFormat(src.surface.format)) ? src.fmt : ColorReadFormat(src.surface.format);
+        if (src_read_fmt == dst.format) {
+            uint32_t face = std::min(r.dst_face, dst.faces - 1);
+            if (src.samples > 1) {
+                if (CanMsResolve(dst.format)) {
+                    ctx_->ResolveSubresource(dst.tex.Get(), face, src.tex.Get(), 0, dst.format);
+                    return;
+                }
+            } else {
+                ctx_->CopySubresourceRegion(dst.tex.Get(), face, 0, 0, 0, src.tex.Get(), 0, nullptr);
+                return;
+            }
+        }
+    }
     bool ms = src.samples > 1;
     Pass pass = ms ? Pass::ResolveMs : Pass::Resolve;
     if (!EnsurePass(pass)) return;
@@ -2954,7 +3489,7 @@ void D3D11Backend::BlitToSwap(ID3D11ShaderResourceView* src, uint32_t swizzle, u
     RunPass(Pass::ResolveFilter, bb_rtv_.Get(), src, c, vp, sc);
 }
 
-void D3D11Backend::BlitToSwapHdr(ID3D11ShaderResourceView* src, uint32_t w, uint32_t h, bool has_ui) {
+void D3D11Backend::BlitToSwapHdr(ID3D11ShaderResourceView* src, uint32_t swizzle, uint32_t w, uint32_t h, bool has_ui) {
     if (!EnsureHdrPass()) return;
     float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
@@ -2962,8 +3497,9 @@ void D3D11Backend::BlitToSwapHdr(ID3D11ShaderResourceView* src, uint32_t w, uint
     uint32_t out_w = std::max(1u, uint32_t(std::lround(vw)));
     uint32_t out_h = std::max(1u, uint32_t(std::lround(vh)));
     if (app::Get().fsr && src && w > 0 && h > 0 && w <= out_w && h <= out_h) {
-        if (RunFsr1(src, kIdentitySwizzle, w, h, out_w, out_h, true, 0, 0, fsr_rt_rtv_[1].Get(), out_w, out_h)) {
+        if (RunFsr1(src, swizzle, w, h, out_w, out_h, true, 0, 0, fsr_rt_rtv_[1].Get(), out_w, out_h)) {
             src = fsr_rt_srv_[1].Get();
+            swizzle = kIdentitySwizzle;
             w = out_w;
             h = out_h;
         }
@@ -2986,14 +3522,20 @@ void D3D11Backend::BlitToSwapHdr(ID3D11ShaderResourceView* src, uint32_t w, uint
     const app::Settings& s = app::Get();
     float paper = float(std::clamp(s.hdr_paper_white, 80u, 500u));
     float peak = std::max(float(std::clamp(s.hdr_peak_nits, 300u, 4000u)), paper);
-    float cb[12] = {
-        vx / float(swap_w_), vy / float(swap_h_), vw / float(swap_w_), vh / float(swap_h_),
-        uv_sx, uv_sy, 0.0f, 0.0f,
-        paper, peak, has_ui ? 1.0f : 0.0f, 0.0f,
+    struct HdrConstants {
+        float game_rect[4];
+        float uv_scale[4];
+        float opts[4];
+        uint32_t swz[4];
+    } cb = {
+        {vx / float(swap_w_), vy / float(swap_h_), vw / float(swap_w_), vh / float(swap_h_)},
+        {uv_sx, uv_sy, 0.0f, 0.0f},
+        {paper, peak, has_ui ? 1.0f : 0.0f, 0.0f},
+        {swizzle, 0, 0, 0},
     };
     Reserve(consts_, kDrawConsts);
     Alloc a = Upload(consts_, sizeof(cb), kCbAlign);
-    if (a.cpu) std::memcpy(a.cpu, cb, sizeof(cb));
+    if (a.cpu) std::memcpy(a.cpu, &cb, sizeof(cb));
     Unmap();
     UINT first = a.offset / 16;
     UINT count = kCbAlign / 16;
@@ -3033,6 +3575,7 @@ void D3D11Backend::RenderUi() {
 
 // the frame and the UI into the back buffer, then shown
 void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
+    GpuPassMark(GpuPass::Present, 0, 0, 0);
     float black[4] = {0, 0, 0, 1};
     if (hdr_active_) {
         bool has_ui = false;
@@ -3057,13 +3600,12 @@ void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
                 has_ui = true;
             }
         }
-        ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
         auto resolved = resolved_.find(ResolvedKey(t.base, 0));
         if (resolved != resolved_.end() && resolved->second.srv) {
             Resolved& r = resolved->second;
             uint32_t w = uint32_t(std::ceil(r.width * r.scale));
             uint32_t h = uint32_t(std::ceil(r.height * r.scale));
-            BlitToSwapHdr(r.srv.Get(), w, h, has_ui);
+            BlitToSwapHdr(r.srv.Get(), Swizzle(t), w, h, has_ui);
         } else if (Texture* tex = EnsureTexture(t)) {
             if (!tex->views[0]) {
                 D3D11_SHADER_RESOURCE_VIEW_DESC v{};
@@ -3072,9 +3614,11 @@ void D3D11Backend::ShowFrame(const xenos::TextureFetch& t) {
                 v.Texture2D.MipLevels = tex->levels;
                 dev_->CreateShaderResourceView(tex->res.Get(), &v, &tex->views[0]);
             }
-            BlitToSwapHdr(tex->views[0].Get(), t.width, t.height, has_ui);
+            BlitToSwapHdr(tex->views[0].Get(), Swizzle(t), t.width, t.height, has_ui);
         } else if (has_ui) {
-            BlitToSwapHdr(nullptr, 1, 1, true);
+            BlitToSwapHdr(nullptr, kIdentitySwizzle, 1, 1, true);
+        } else {
+            ctx_->ClearRenderTargetView(bb_rtv_.Get(), black);
         }
         if (ext_) ext_->Presenting(ext_ctx_);
     } else {
@@ -3128,12 +3672,19 @@ void D3D11Backend::Present(const uint32_t front[6]) {
         ScopedTimer pres_timer(g_perf.present_ns, perf);
         ShowFrame(t);
     }
+    GpuPassEnd();
     uint32_t f = uint32_t(frame_ % kFrames);
-    ctx_->End(frame_done_[f].Get());
-    frame_issued_[f] = true;
-    if (fence_) {
+    if (fence_ && fence_event_) {
         ctx4_->Signal(fence_.Get(), ++fence_value_);
+        frame_fence_[f] = fence_value_;
         latency::Submitted(latency_fence_, fence_value_);
+    } else {
+        ctx_->End(frame_done_[f].Get());
+        frame_issued_[f] = true;
+        if (fence_) {
+            ctx4_->Signal(fence_.Get(), ++fence_value_);
+            latency::Submitted(latency_fence_, fence_value_);
+        }
     }
     presents_++;
     frame_++;
@@ -3141,10 +3692,12 @@ void D3D11Backend::Present(const uint32_t front[6]) {
         ScopedTimer gpu_timer(g_perf.gpu_wait_ns, perf);
         WaitFrame(uint32_t(frame_ % kFrames));
     }
+    GpuFrameBegin();
     {
         ScopedTimer post_timer(g_perf.post_present_ns, perf);
         HashAhead();
         frame_textures_.clear();
+        tex_cache_gen_++;
         LandCpuReads();
         if (texturedumper::Update()) ReleasePackTextures();
         latency::Executed();
@@ -3167,7 +3720,12 @@ void D3D11Backend::Present(const uint32_t front[6]) {
         g_perf_apply_ns.store(0, std::memory_order_relaxed);
         g_perf_max_draw_run_sum.store(0, std::memory_order_relaxed);
     } else if (perf_now) {
-        LogPerf();
+        std::string logged;
+        LogPerf(&logged);
+        if (!logged.empty()) {
+            std::string gpu = gpu_seg_.Report();
+            if (!gpu.empty()) LOGR("perf: %s", gpu.c_str());
+        }
     }
     was_perf = perf_now;
     ApplySettings();

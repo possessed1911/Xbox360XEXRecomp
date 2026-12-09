@@ -133,6 +133,7 @@ namespace gpu {
     X(vkDestroyQueryPool)               \
     X(vkGetQueryPoolResults)            \
     X(vkCmdResetQueryPool)              \
+    X(vkCmdWriteTimestamp)              \
     X(vkCmdBeginQuery)                  \
     X(vkCmdEndQuery)                    \
     X(vkQueueSubmit)                    \

@@ -139,11 +139,22 @@ struct IndexRange {
 template <class F>
 void EachSpan(const xenos::TextureFetch& t, const std::vector<xenos::Level>& levels, F f) {
     const xenos::FormatInfo& fi = xenos::Info(t.format);
+    uint32_t prev_addr = 0;
+    uint64_t prev_total = 0;
+    bool has_prev = false;
     for (const xenos::Level& l : levels) {
         uint64_t bytes = uint64_t(l.pitch_blocks) * l.rows_blocks * fi.bytes;
         uint64_t total = l.face_stride ? uint64_t(l.face_stride) * (t.depth - 1) + bytes : bytes;
-        f(l.address, uint32_t(std::min<uint64_t>(total, UINT32_MAX - l.address)));
+        if (has_prev && l.address == prev_addr) {
+            prev_total = std::max(prev_total, total);
+            continue;
+        }
+        if (has_prev) f(prev_addr, uint32_t(std::min<uint64_t>(prev_total, UINT32_MAX - prev_addr)));
+        prev_addr = l.address;
+        prev_total = total;
+        has_prev = true;
     }
+    if (has_prev) f(prev_addr, uint32_t(std::min<uint64_t>(prev_total, UINT32_MAX - prev_addr)));
 }
 
 // checks a texture's bytes hold before its pages are watched for writes: well past a 15 fps video even at 2000 fps
@@ -185,6 +196,39 @@ bool WatchPages(T& tex) {
     });
     tex.watched = ok;
     return ok;
+}
+
+constexpr uint32_t kRewritesWatched = 4;
+
+// nothing wrote the kept buffer's watched physical pages since its copy
+template <class T>
+bool UnwrittenRange(T& k) {
+    if (!k.watched) return false;
+    uint64_t writes = mem::Writes();
+    if (writes == k.writes_seen) return true;
+    if (mem::WriteSum(k.pa, k.bytes) != k.write_sum) {
+        k.watched = false;
+        k.rewrites++;
+        return false;
+    }
+    k.writes_seen = writes;
+    return true;
+}
+
+// counts before protection, the copy after: a write landing between them is in the copy
+template <class T>
+void WatchRange(T& k, const uint8_t* bytes, uint64_t size) {
+    if (!size || size > mem::kPhysicalSize) return;
+    uintptr_t base = reinterpret_cast<uintptr_t>(mem::Base());
+    uintptr_t at = reinterpret_cast<uintptr_t>(bytes);
+    if (at < base || at - base >= 0x100000000ull) return;
+    uint32_t va = uint32_t(at - base);
+    if (!mem::InPhysical(va)) return;
+    k.pa = mem::PhysicalFromVirtual(va);
+    k.bytes = uint32_t(size);
+    k.writes_seen = mem::Writes();
+    k.write_sum = mem::WriteSum(k.pa, k.bytes);
+    k.watched = mem::Watch(k.pa, k.bytes);
 }
 
 // BMP: BITMAPFILEHEADER then BITMAPINFOHEADER, 32 bit top down

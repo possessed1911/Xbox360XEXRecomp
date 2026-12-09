@@ -7,6 +7,7 @@
 #include "gpu/compiler.h"
 #include "gpu/ext.h"
 #include "gpu/fsr1.h"
+#include "gpu/gpu_segments.h"
 #include "gpu/latency.h"
 #include "gpu/postprocess.h"
 #include "gpu/shaders.h"
@@ -55,6 +56,7 @@ namespace {
 
 constexpr int kFrames = 3;  // frames in flight, as the Direct3D renderers keep
 constexpr VkDeviceSize kDataChunk = 32ull << 20;   // indices and vertex bytes, a chunk at a time
+constexpr VkDeviceSize kPersistentData = 64ull << 20;  // cross-frame double-buffered vertex/index ring (128 MB total)
 constexpr VkDeviceSize kConstChunk = 8ull << 20;   // constant buffers
 constexpr VkDeviceSize kStageChunk = 16ull << 20;  // texture uploads; a bigger one takes a buffer of its own
 constexpr uint32_t kLanes = 7;                     // the render thread's and six that record batches of draws
@@ -546,7 +548,16 @@ struct Resolved {
     uint32_t height = 0;
     float scale = 1;  // host texels per title texel
     uint32_t faces = 1;
+    bool cube = false;
+    bool depth = false;
     int32_t copied = -1;  // the guest format a D3DX copy wrote, which block compressed fetches may read
+};
+
+// resolved texture slots bound on a stage and the texel shift from scaling them
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;
+    float shift = 0;
 };
 
 constexpr uint32_t kReadSlots = 4;  // copies of one texture on their way back: frames in flight plus one
@@ -592,6 +603,7 @@ struct StateKey {
     uint32_t stencil = 0;  // read and write masks
     uint32_t su_mode = 0;
     float poly_offset[2] = {};
+    uint32_t depth_float24 = 0;
 };
 
 // what a draw's pipeline is made of past the dynamic state: its shaders, blend, targets and topology class
@@ -618,7 +630,7 @@ struct ChunkRing {
 
 // Fenced draws read guest memory the title leaves alone until a fence past them passes, so what a fenced draw
 // uploaded is used again by later ones until a fence passes or the data moves to another chunk (an epoch)
-constexpr size_t kKeptUploads = 4096;  // a power of two
+constexpr size_t kKeptUploads = 16384;  // a power of two
 
 struct KeptVertices {
     const uint8_t* data = nullptr;
@@ -626,6 +638,13 @@ struct KeptVertices {
     uint64_t end = 0;
     uint64_t epoch = 0;
     uint32_t offset = 0;  // in the data chunk
+    uint64_t data_epoch = 0;
+    bool watched = false;
+    uint32_t pa = 0;
+    uint32_t bytes = 0;
+    uint64_t write_sum = 0;
+    uint64_t writes_seen = 0;
+    uint32_t rewrites = 0;
 };
 
 struct KeptIndices {
@@ -636,11 +655,18 @@ struct KeptIndices {
     uint32_t offset = 0;
     uint32_t min = 0;
     uint32_t max = 0;
+    uint64_t data_epoch = 0;
+    bool watched = false;
+    uint32_t pa = 0;
+    uint32_t bytes = 0;
+    uint64_t write_sum = 0;
+    uint64_t writes_seen = 0;
+    uint32_t rewrites = 0;
 };
 
 size_t KeptSlot(const void* data, uint64_t a, uint64_t b) {
     uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(data)) + a * 31 + b) * 0x9E3779B97F4A7C15ull;
-    return size_t(h >> 52) & (kKeptUploads - 1);
+    return size_t(h >> 50) & (kKeptUploads - 1);
 }
 
 // the passes: a strip of four over the viewport, p in b0, t0 and s0. resolve copies a target's rect, by sample when
@@ -670,8 +696,12 @@ float4 resolve(O i) : SV_Target {
     int2 at = int2(i.uv);
 #if MS
     float4 c = 0;
-    for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
-    c /= opts.x;
+    if (opts.y != 0) {
+        c = img.Load(at, 0);
+    } else {
+        for (uint s = 0; s < uint(opts.x); s++) c += img.Load(at, s);
+        c /= opts.x;
+    }
 #elif FILTER
     float2 size;
     img.GetDimensions(size.x, size.y);
@@ -710,7 +740,7 @@ struct PassConstants {
 };
 
 const char* kHdrPresentHlsl = R"(
-cbuffer P : register(b0) { float4 game_rect; float4 uv_scale; float4 opts; };
+cbuffer P : register(b0) { float4 game_rect; float4 uv_scale; float4 opts; uint4 swz; };
 Texture2D<float4> game_tex : register(t0);
 Texture2D<float4> ui_tex : register(t1);
 SamplerState ls : register(s0);
@@ -721,6 +751,11 @@ O vs(uint id : SV_VertexID) {
     o.p = float4(t * float2(2, -2) + float2(-1, 1), 0, 1);
     o.uv = t;
     return o;
+}
+float4 SwizzleHdr(float4 v) {
+    float c[6] = {v.x, v.y, v.z, v.w, 0.0, 1.0};
+    uint m = swz.x;
+    return float4(c[m & 7], c[(m >> 3) & 7], c[(m >> 6) & 7], c[(m >> 9) & 7]);
 }
 float4 hdr_present(O i) : SV_Target {
     static const float3x3 kRec709ToRec2020 = float3x3(
@@ -734,7 +769,7 @@ float4 hdr_present(O i) : SV_Target {
     float2 guv = (i.uv - game_rect.xy) / game_rect.zw;
     float3 lin2020 = 0;
     if (guv.x >= 0.0 && guv.x <= 1.0 && guv.y >= 0.0 && guv.y <= 1.0) {
-        float3 g = max(game_tex.SampleLevel(ls, guv * uv_scale.xy, 0).rgb, 0.0);
+        float3 g = max(SwizzleHdr(game_tex.SampleLevel(ls, guv * uv_scale.xy, 0)).rgb, 0.0);
         float3 lin709 = pow(g, 2.2);
         float mx = max(lin709.r, max(lin709.g, lin709.b));
         float knee = max_rel * 0.8;
@@ -822,7 +857,7 @@ struct Perf {
 };
 Perf g_perf;
 
-void LogPerf() {
+void LogPerf(std::string* logged = nullptr) {
     Perf& p = g_perf;
     p.frames++;
     double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - p.start).count();
@@ -871,11 +906,19 @@ void LogPerf() {
     s.tex_mb = p.tex_bytes / kMb / n;
     PublishPerfStats(s);
 
-    LOGR("perf: %.1f fps, %.2f ms/frame | per frame %.0f draws, %.1f resolves, %.1f clears, %.1f texture uploads "
-         "%.2f MB, %.2f MB uploaded, %.0f descriptor sets | %u shaders, %u pipelines made",
-         n / secs, secs * 1000 / n, p.draws / n, p.resolves / n, p.clears / n, p.tex_uploads / n,
-         p.tex_bytes / n / kMb, p.upload_bytes / n / kMb, p.sets / n, p.shaders, p.pipelines);
+    LOGR("perf: %.1f fps (%.2f ms) | title_wait %.2f ms, title_d3d %.2f ms, render_idle %.2f ms, gpu_wait %.2f ms, "
+         "present %.2f ms (flip %.2f) | draw %.2f ms (prep %.2f, idx %.2f, vtx %.2f, tex %.2f, const %.2f) | "
+         "apply %.2f, res %.2f, post %.2f",
+         s.fps, s.frame_ms, s.title_wait_ms, s.title_d3d_ms, s.render_idle_ms, s.gpu_wait_ms, s.present_ms, s.flip_ms,
+         s.draw_ms, s.prepare_ms, s.idx_ms, s.vtx_ms, s.tex_ms, s.const_ms, s.apply_ms, s.resolve_ms,
+         s.post_present_ms);
+    LOGR("perf: %.0f draws (batch %.0f, max_run %.0f), %.1f res, %.1f clr, %.1f fences, %.1f chunks, %.0f sets | "
+         "upload %.1f MB (vtx %.1f MB %.0f/%.0f, idx %.1f MB %.0f/%.0f, tex %.1f MB) | %u sh, %u pso",
+         s.draws, s.batch_draws, s.max_draw_run, p.resolves / n, p.clears / n, s.fences, s.chunks, p.sets / n,
+         s.upload_mb, s.vtx_mb, s.vtx_hits, s.vtx_hits + s.vtx_misses, s.idx_mb, s.idx_hits,
+         s.idx_hits + s.idx_misses, s.tex_mb, p.shaders, p.pipelines);
     p = Perf{};
+    if (logged) *logged = "1";
 }
 
 // the device and its timeline as anti latency's thread waits on them: the renderer may go meanwhile
@@ -990,6 +1033,7 @@ private:
     void Retire(Buffer& b);
     void DestroyGarbage(Garbage& g);
     Alloc Take(ChunkRing& ring, VkDeviceSize size, VkDeviceSize align, VkDeviceSize reach = 0);
+    Alloc TakeData(VkDeviceSize size, VkDeviceSize align);
     void ReserveData(VkDeviceSize size);
     VkImageView View(Image& img, VkImageViewType type, uint32_t swizzle, VkFormat format = VK_FORMAT_UNDEFINED);
 
@@ -1047,7 +1091,7 @@ private:
 
     // textures
     Resolved* FindResolved(const xenos::TextureFetch& t, const TextureBinding& b);
-    VkImageView TextureView(const TextureBinding& b, const uint32_t fetch[6]);
+    VkImageView TextureView(const TextureBinding& b, const uint32_t fetch[6], float* shift = nullptr);
     Texture* EnsureTexture(const xenos::TextureFetch& t);
     bool MakeTexture(Texture& tex, const xenos::TextureFetch& t);
     Texture* FrameTexture(const uint32_t fetch[6], const xenos::TextureFetch& t);
@@ -1061,7 +1105,7 @@ private:
     void LatchPackImage(Texture& tex);
     void CreatePackTexture(Texture& r, const texturedumper::Image& img);
     void ReleasePackTextures();
-    VkSampler Sampler(const TextureBinding& b, const uint32_t fetch[6]);
+    VkSampler Sampler(const TextureBinding& b, const uint32_t fetch[6], bool* point = nullptr);
     void TexFlags(const State& s, const ShaderInfo& info, ShaderStage stage, uint8_t flags[32]);
     VkDescriptorSet BindTextures(const State& s, const ShaderInfo& info, ShaderStage stage, uint32_t slots);
 
@@ -1089,7 +1133,7 @@ private:
 
     // resolves, copies and present
     Resolved& EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
-                             uint32_t faces = 1);
+                             uint32_t faces = 1, bool cube = false);
     void DropSpare(std::unordered_multimap<uint64_t, Resolved>::iterator it);
     void DropResolved(uint32_t base);
     void DropResolvedImage(Resolved& r);
@@ -1115,8 +1159,8 @@ private:
     void RunPreHudPostProcess(Target* rt);
     void BlitToSwap(VkImageView src, uint32_t swizzle, uint32_t tex_w, uint32_t tex_h, uint32_t w, uint32_t h,
                     uint32_t index);
-    void BlitToSwapHdr(VkImageView src, uint32_t tex_w, uint32_t tex_h, uint32_t w, uint32_t h, bool has_ui,
-                       uint32_t index);
+    void BlitToSwapHdr(VkImageView src, uint32_t swizzle, uint32_t tex_w, uint32_t tex_h, uint32_t w, uint32_t h,
+                       bool has_ui, uint32_t index);
     void ClearSwapImage(Image& bb);
     void RenderUi(uint32_t index);
     void ShowFrame(const xenos::TextureFetch& t);
@@ -1226,6 +1270,12 @@ private:
     VkPipelineCache cache_ = VK_NULL_HANDLE;
 
     Frame frames_[kFrames];
+    Buffer persistent_data_[2];      // cross-frame vertex/index ring buffers (double-buffered for stall-free wrap)
+    VkDeviceSize data_used_ = 0;
+    uint32_t data_cur_ = 0;
+    uint64_t data_epoch_ = 1;
+    uint64_t data_frame_[2] = {~0ull, ~0ull};
+    uint64_t data_done_[2] = {};
     uint64_t frame_ = 0;
     VkSemaphore timeline_ = VK_NULL_HANDLE;
     std::shared_ptr<Timeline> timeline_owner_;
@@ -1265,6 +1315,16 @@ private:
         uint64_t epoch = 0;
         uint32_t used = 0;
     };
+    struct FetchStageSet {
+        const ShaderInfo* info = nullptr;
+        uint32_t aniso = 0;
+        uint64_t frame = ~0ull;
+        uint64_t epoch = 0;
+        uint32_t used = 0;
+        uint32_t fetch[kPsTextures][6] = {};
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        ResolveShift resolves;
+    };
     struct Held {
         std::vector<uint8_t> bytes;
         uint32_t offset = 0;
@@ -1294,6 +1354,11 @@ private:
         Binds binds;
         StageSet last_stage_set[2];
         std::unordered_map<uint64_t, StageSet> stage_sets[2];
+        FetchStageSet last_fetch_set[2];
+        std::unordered_map<uint64_t, FetchStageSet> fetch_sets[2];
+        VkDescriptorSet empty_stage_set[2] = {};
+        uint64_t empty_stage_frame[2] = {~0ull, ~0ull};
+        ResolveShift draw_resolves[2];
         VkDescriptorSet draw_set = VK_NULL_HANDLE;
         VkBuffer draw_set_buffers[2] = {};
         uint8_t const_last[2][kConstBytes] = {};
@@ -1434,6 +1499,49 @@ private:
 
     // occlusion: a query per counted draw from the pool, each title query the draws it was open for
     VkQueryPool query_pool_ = VK_NULL_HANDLE;
+    // per-pass GPU time: a timestamp where each pass starts, read back once the frame's submit is past
+    static constexpr uint32_t kStampStride = 256;
+    VkQueryPool ts_pool_ = VK_NULL_HANDLE;
+    double ts_ms_ = 0;
+    bool ts_on_ = false;
+    bool ts_valid_[kFrames] = {};
+    GpuSegments gpu_seg_;
+    void GpuPassMark(GpuPass p, uint64_t target, uint32_t w, uint32_t h) {
+        if (!ts_on_ || !OnRenderThread()) return;
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        uint32_t i = gpu_seg_.Mark(slot, p, target, w, h);
+        if (i != GpuSegments::kNone) {
+            vkCmdWriteTimestamp(CurrentFrame().cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ts_pool_, slot * kStampStride + i);
+        }
+    }
+    void GpuPassEnd() {
+        if (!ts_on_) return;
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        uint32_t i = gpu_seg_.Close(slot);
+        if (i == GpuSegments::kNone) return;
+        vkCmdWriteTimestamp(CurrentFrame().cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ts_pool_, slot * kStampStride + i);
+        ts_valid_[slot] = true;
+    }
+    // the slot's frame is past its submit: its passes into the averages
+    void GpuFrameCollect() {
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        if (!ts_valid_[slot] || !ts_pool_) return;
+        ts_valid_[slot] = false;
+        uint64_t ticks[GpuSegments::kStamps];
+        uint32_t n = gpu_seg_.Stamps(slot);
+        if (!n) return;
+        VkResult r = vkGetQueryPoolResults(device_, ts_pool_, slot * kStampStride, n, sizeof(ticks[0]) * n, ticks,
+                                           sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT);
+        if (r == VK_SUCCESS) gpu_seg_.Collect(slot, ticks, ts_ms_);
+    }
+    // the new frame's slot: reset on the frame's own commands, which Begin just opened
+    void GpuFrameBegin() {
+        uint32_t slot = uint32_t(frame_ % kFrames);
+        ts_on_ = ts_pool_ && PerfActive();
+        if (!ts_on_) return;
+        vkCmdResetQueryPool(CurrentFrame().cmd, ts_pool_, slot * kStampStride, kStampStride);
+        gpu_seg_.BeginFrame(slot);
+    }
     std::vector<uint64_t> query_value_ = std::vector<uint64_t>(kQueries);  // the submit that last ran each
     uint32_t query_next_ = 0;
     struct TitleQuery {
@@ -1485,6 +1593,7 @@ VulkanBackend::~VulkanBackend() {
             vkDestroyCommandPool(device_, f.pool, nullptr);
             vkDestroySemaphore(device_, f.acquired, nullptr);
         }
+        for (Buffer& b : persistent_data_) DestroyBuffer(b);
         for (size_t li = 1; li < lanes_.size(); li++) {
             for (FrameLane& fl : lanes_[li]->frames) {
                 for (ChunkRing* ring : {&fl.data, &fl.consts}) {
@@ -1778,6 +1887,16 @@ bool VulkanBackend::CreateFrames() {
     if (vkCreateQueryPool(device_, &qi, nullptr, &query_pool_) != VK_SUCCESS) {
         query_pool_ = VK_NULL_HANDLE;
         LOGE("Vulkan: no occlusion queries, the title's stay pending");
+    }
+    if (props_.limits.timestampPeriod > 0) {
+        VkQueryPoolCreateInfo ti2{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        ti2.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        ti2.queryCount = kStampStride * kFrames;
+        if (vkCreateQueryPool(device_, &ti2, nullptr, &ts_pool_) == VK_SUCCESS) {
+            ts_ms_ = double(props_.limits.timestampPeriod) * 1e-6;
+        } else {
+            ts_pool_ = VK_NULL_HANDLE;
+        }
     }
     return true;
 }
@@ -2204,8 +2323,14 @@ bool VulkanBackend::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, Vk
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(device_, out.buffer, &req);
     constexpr VkMemoryPropertyFlags cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    bool allocated = memory_.Allocate(req, want, true, out.mem) ||
-                     ((want & cached) && memory_.Allocate(req, want & ~cached, true, out.mem));
+    constexpr VkMemoryPropertyFlags device_host = kHostWrite | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    bool allocated = false;
+    // Prefer ReBAR / BAR VRAM for GPU-read host-written buffers (vertices, indices, UBOs), falling back to system RAM
+    if (want == kHostWrite) allocated = memory_.Allocate(req, device_host, true, out.mem);
+    if (!allocated) {
+        allocated = memory_.Allocate(req, want, true, out.mem) ||
+                    ((want & cached) && memory_.Allocate(req, want & ~cached, true, out.mem));
+    }
     if (!allocated || vkBindBufferMemory(device_, out.buffer, out.mem.memory, out.mem.offset) != VK_SUCCESS) {
         DestroyBuffer(out);
         return false;
@@ -2278,9 +2403,53 @@ Alloc VulkanBackend::Take(ChunkRing& ring, VkDeviceSize size, VkDeviceSize align
 
 // the draw's indices and vertices fit in the data chunk they start in
 void VulkanBackend::ReserveData(VkDeviceSize size) {
-    ChunkRing& ring = DataRing();
-    if (!ring.chunks.empty() && ring.used + size <= ring.size) return;
-    Take(ring, 0, 1, size);
+    if (!OnRenderThread()) {
+        ChunkRing& ring = DataRing();
+        if (!ring.chunks.empty() && ring.used + size <= ring.size) return;
+        Take(ring, 0, 1, size);
+        return;
+    }
+    if (!persistent_data_[data_cur_].buffer) {
+        if (!CreateBuffer(kPersistentData, kChunkUsage, kHostWrite, persistent_data_[data_cur_])) return;
+        data_used_ = 0;
+        data_epoch_++;
+        lanes_[0]->upload_epoch++;
+        lanes_[0]->draw_set = VK_NULL_HANDLE;
+        g_perf.chunks++;
+    }
+    if (data_used_ + size <= persistent_data_[data_cur_].size) {
+        data_frame_[data_cur_] = frame_;
+        return;
+    }
+    uint32_t next = 1 - data_cur_;
+    if (data_frame_[next] == frame_) {
+        Submit(true);
+        Begin();
+    } else if (data_done_[next] > 0) {
+        ScopedTimer gpu_timer(g_perf.gpu_wait_ns);
+        WaitValue(data_done_[next]);
+    }
+    data_cur_ = next;
+    if (!persistent_data_[data_cur_].buffer) {
+        CreateBuffer(kPersistentData, kChunkUsage, kHostWrite, persistent_data_[data_cur_]);
+    }
+    data_used_ = 0;
+    data_epoch_++;
+    data_frame_[data_cur_] = frame_;
+    lanes_[0]->upload_epoch++;
+    lanes_[0]->draw_set = VK_NULL_HANDLE;
+    g_perf.chunks++;
+}
+
+Alloc VulkanBackend::TakeData(VkDeviceSize size, VkDeviceSize align) {
+    if (!OnRenderThread()) return Take(DataRing(), size, align);
+    g_perf.upload_bytes += size;
+    VkDeviceSize at = (data_used_ + align - 1) & ~(align - 1);
+    Buffer& b = persistent_data_[data_cur_];
+    if (!b.buffer || at + size > b.size) return {};
+    data_used_ = at + size;
+    data_frame_[data_cur_] = frame_;
+    return {b.buffer, at, b.mem.map + at};
 }
 
 // Recording
@@ -2337,6 +2506,9 @@ void VulkanBackend::Submit(bool wait, const Presenting* p) {
     VkResult r = vkQueueSubmit2(queue_, 1, &si, VK_NULL_HANDLE);
     if (r != VK_SUCCESS && !lost_.exchange(true)) LOGE("Vulkan: submit failed (%d), the GPU is lost", int(r));
     f.value = value_;
+    for (int i = 0; i < 2; i++) {
+        if (data_frame_[i] == frame_) data_done_[i] = value_;
+    }
     for (uint32_t q : open_queries_) title_queries_[q].value = value_;
     if (wait) WaitValue(value_);
 }
@@ -2357,8 +2529,11 @@ void VulkanBackend::RecycleFrame(Frame& f) {
     for (VkDescriptorPool p : f.pools) vkResetDescriptorPool(device_, p, 0);
     f.pool_at = 0;
     lanes_[0]->draw_set = VK_NULL_HANDLE;
-    lanes_[0]->upload_epoch++;
     lanes_[0]->const_epoch_now++;
+    for (int i = 0; i < 2; i++) {
+        lanes_[0]->stage_sets[i].clear();
+        lanes_[0]->fetch_sets[i].clear();
+    }
     uint32_t fi = uint32_t(&f - frames_);
     for (size_t li = 1; li < lanes_.size(); li++) {
         Lane& lane = *lanes_[li];
@@ -2749,13 +2924,53 @@ void VulkanBackend::ClearTarget(Target& t, uint32_t flags, const float color[4],
         if (l.open[i] == &t.img) open = int(i);
     }
     if (open < 0 && !rect) {
-        Transition(t.img, kCopyDest);
-        VkImageSubresourceRange range{aspect, 0, 1, 0, 1};
-        if (t.depth) {
-            vkCmdClearDepthStencilImage(Cmd(), t.img.image, kCopyDest, &value.depthStencil, 1, &range);
-        } else {
-            vkCmdClearColorImage(Cmd(), t.img.image, kCopyDest, &value.color, 1, &range);
+        EndRendering();
+        Transition(t.img, kAttachment);
+        if (l.attachments_written) {
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                                VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                                VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            mb.dstAccessMask = mb.srcAccessMask | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+            VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            di.memoryBarrierCount = 1;
+            di.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(Cmd(), &di);
+            l.attachments_written = false;
         }
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingAttachmentInfo sa{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {t.img.w, t.img.h}};
+        ri.layerCount = 1;
+        if (t.depth) {
+            da.imageView = t.img.attach;
+            da.imageLayout = kAttachment;
+            da.loadOp = (flags & kClearZ) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.clearValue = value;
+            sa.imageView = t.img.attach;
+            sa.imageLayout = kAttachment;
+            sa.loadOp = (flags & kClearStencil) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            sa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            sa.clearValue = value;
+            ri.pDepthAttachment = &da;
+            ri.pStencilAttachment = &sa;
+        } else {
+            ca.imageView = TargetView(t);
+            ca.imageLayout = kAttachment;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.clearValue = value;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+        }
+        vkCmdBeginRendering(Cmd(), &ri);
+        vkCmdEndRendering(Cmd());
+        l.attachments_written = true;
         return;
     }
     if (open < 0) {
@@ -2792,7 +3007,7 @@ void VulkanBackend::ClearSpan(const Target& cleared, uint32_t flags, const float
 }
 
 void VulkanBackend::ApplySpanClear(Target& t) {
-    if (!OnRenderThread()) return;
+    if (!OnRenderThread() || span_clears_.empty()) return;
     auto held = span_clears_.find(&t);
     if (held == span_clears_.end()) return;
     SpanClear c = held->second;
@@ -3078,7 +3293,7 @@ Resolved* VulkanBackend::FindResolved(const xenos::TextureFetch& t, const Textur
     bool blocks = xenos::Info(t.format).block > 1 && resolved->second.copied != int32_t(t.format);
     bool cube = b.dimension == uint8_t(xenos::Dimension::Cube);
     bool stacked = StackedFetch(b, t);
-    bool fits = resolved->second.faces == 6 ? cube
+    bool fits = resolved->second.cube ? cube
               : resolved->second.faces > 1 ? (stacked || b.dimension <= 1)
                                            : (b.dimension <= 1 || FlatFetch(b, t));
     return fits && !blocks ? &resolved->second : nullptr;
@@ -3086,14 +3301,18 @@ Resolved* VulkanBackend::FindResolved(const xenos::TextureFetch& t, const Textur
 
 // the view a fetch reads with the fetch's swizzle, readable; null where the host holds no texture or not of the
 // dimension the fetch reads, which reads zero
-VkImageView VulkanBackend::TextureView(const TextureBinding& b, const uint32_t fetch[6]) {
+VkImageView VulkanBackend::TextureView(const TextureBinding& b, const uint32_t fetch[6], float* shift) {
+    if (shift) *shift = 0;
     xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
     uint32_t swizzle = Swizzle(t);
     if (Resolved* r = FindResolved(t, b)) {
         Transition(r->img, kReadOnly);
-        VkImageViewType type = r->faces == 6 ? VK_IMAGE_VIEW_TYPE_CUBE
+        VkImageViewType type = r->cube ? VK_IMAGE_VIEW_TYPE_CUBE
                              : (r->faces > 1 && StackedFetch(b, t) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
                                                                    : VK_IMAGE_VIEW_TYPE_2D);
+        // host texel i holds title position i / s, the console's texel i title position i;
+        // depth resolves (shadow maps, scene depth) stay at full host resolution for PCF and depth reads
+        if (shift) *shift = (r->faces > 1 || r->depth) ? 0 : (r->scale - 1) / 2;
         return View(r->img, type, swizzle);
     }
     Texture* tex = FrameTexture(fetch, t);
@@ -3227,6 +3446,7 @@ void VulkanBackend::CreatePackTexture(Texture& r, const texturedumper::Image& im
 void VulkanBackend::ReleasePackTextures() {
     for (auto& [key, t] : pack_textures_) Retire(t.img);
     pack_textures_.clear();
+    stage_epoch_++;
     Unbind();
 }
 
@@ -3346,7 +3566,7 @@ void VulkanBackend::UploadLevel(Image& img, uint32_t layer, uint32_t level, cons
 }
 
 // the fetch constant's filters, overridden by the instruction's where it sets them
-VkSampler VulkanBackend::Sampler(const TextureBinding& b, const uint32_t fetch[6]) {
+VkSampler VulkanBackend::Sampler(const TextureBinding& b, const uint32_t fetch[6], bool* point) {
     xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
     uint32_t mag = b.mag != kFilterFromFetch ? b.mag : t.mag_filter;
     uint32_t min = b.min != kFilterFromFetch ? b.min : t.min_filter;
@@ -3366,6 +3586,7 @@ VkSampler VulkanBackend::Sampler(const TextureBinding& b, const uint32_t fetch[6
         si.anisotropyEnable = VK_TRUE;
         si.maxAnisotropy = std::min(float(1u << (aniso - 1)), props_.limits.maxSamplerAnisotropy);
     }
+    if (point) *point = si.minFilter == VK_FILTER_NEAREST && si.magFilter == VK_FILTER_NEAREST;
     si.addressModeU = AddressMode(t.clamp[0], mirror_once_);
     si.addressModeV = AddressMode(t.clamp[1], mirror_once_);
     si.addressModeW = AddressMode(t.clamp[2], mirror_once_);
@@ -3404,58 +3625,107 @@ VkSampler VulkanBackend::Sampler(const TextureBinding& b, const uint32_t fetch[6
     return out ? out : point_;
 }
 
-// a stage's views and samplers as set 1 or 2: written anew only when they differ from the stage's last
+// a stage's views and samplers as set 1 or 2: cached pre-decode by (info, fetch[]) and written only for used slots
 VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& info, ShaderStage stage,
                                             uint32_t slots) {
     uint32_t side = stage == ShaderStage::Vertex ? 0 : 1;
     uint32_t used = std::min<uint32_t>(uint32_t(info.textures.size()), slots);
+    Lane& l = L();
+    if (used == 0) {
+        l.draw_resolves[side] = {};
+        if (l.empty_stage_set[side] && l.empty_stage_frame[side] == frame_) return l.empty_stage_set[side];
+        VkDescriptorSet set = NewSet(draw_layouts_[1 + side]);
+        if (!set) return VK_NULL_HANDLE;
+        l.empty_stage_set[side] = set;
+        l.empty_stage_frame[side] = frame_;
+        return set;
+    }
+    uint32_t fetches[kPsTextures][6];
+    for (uint32_t i = 0; i < used; i++) ReadFetch(s, info.textures[i].fetch, fetches[i]);
+    uint32_t aniso = app::Get().aniso;
+    size_t fetch_bytes = used * sizeof(fetches[0]);
+    FetchStageSet& last_f = l.last_fetch_set[side];
+    if (last_f.set && last_f.frame == frame_ && last_f.epoch == stage_epoch_ && last_f.info == &info &&
+        last_f.aniso == aniso && last_f.used == used && std::memcmp(last_f.fetch, fetches, fetch_bytes) == 0) {
+        l.draw_resolves[side] = last_f.resolves;
+        return last_f.set;
+    }
+    uint64_t fh = Hash64(fetches, fetch_bytes,
+                         uint64_t(reinterpret_cast<uintptr_t>(&info)) ^ (uint64_t(aniso) << 56));
+    FetchStageSet& fentry = l.fetch_sets[side][fh];
+    if (fentry.set && fentry.frame == frame_ && fentry.epoch == stage_epoch_ && fentry.info == &info &&
+        fentry.aniso == aniso && fentry.used == used && std::memcmp(fentry.fetch, fetches, fetch_bytes) == 0) {
+        std::memcpy(last_f.fetch, fetches, fetch_bytes);
+        last_f.info = &info;
+        last_f.aniso = aniso;
+        last_f.frame = frame_;
+        last_f.epoch = stage_epoch_;
+        last_f.used = used;
+        last_f.set = fentry.set;
+        last_f.resolves = fentry.resolves;
+        l.draw_resolves[side] = fentry.resolves;
+        return fentry.set;
+    }
     VkImageView views[kPsTextures] = {};
     VkSampler samplers[kPsTextures] = {};
-    for (uint32_t i = 0; i < slots; i++) {
-        views[i] = dummy_[0].view;
-        samplers[i] = point_;
-    }
+    ResolveShift resolves;
     for (uint32_t i = 0; i < used; i++) {
         const TextureBinding& b = info.textures[i];
-        uint32_t fetch[6];
-        ReadFetch(s, b.fetch, fetch);
+        const uint32_t* fetch = fetches[i];
         xenos::TextureFetch t = xenos::DecodeTextureFetch(fetch);
         bool stacked = StackedFetch(b, t);
         uint32_t dim = FlatFetch(b, t) ? uint32_t(xenos::Dimension::D2) : b.dimension;
-        VkImageView view = TextureView(b, fetch);
+        float shift = 0;
+        VkImageView view = TextureView(b, fetch, &shift);
         if (!view) {
             view = stacked ? dummy_[3].view : (dim == 3 ? dummy_[2].view : (dim == 2 ? dummy_[1].view : dummy_[0].view));
         }
         views[i] = view;
-        samplers[i] = Sampler(b, fetch);
+        bool point = false;
+        samplers[i] = Sampler(b, fetch, &point);
+        if (shift > 0) {
+            resolves.slots |= 1u << i;
+            if (point) resolves.point |= 1u << i;
+            resolves.shift = shift;
+        }
     }
-    Lane& l = L();
+    l.draw_resolves[side] = resolves;
+    auto record_fetch = [&](VkDescriptorSet set) {
+        std::memcpy(fentry.fetch, fetches, fetch_bytes);
+        std::memcpy(last_f.fetch, fetches, fetch_bytes);
+        fentry.info = last_f.info = &info;
+        fentry.aniso = last_f.aniso = aniso;
+        fentry.frame = last_f.frame = frame_;
+        fentry.epoch = last_f.epoch = stage_epoch_;
+        fentry.used = last_f.used = used;
+        fentry.set = last_f.set = set;
+        fentry.resolves = last_f.resolves = resolves;
+        return set;
+    };
     StageSet& last = l.last_stage_set[side];
     if (last.set && last.frame == frame_ && last.epoch == stage_epoch_ && last.used == used &&
-        (!used || (std::memcmp(last.views, views, used * sizeof(VkImageView)) == 0 &&
-                   std::memcmp(last.samplers, samplers, used * sizeof(VkSampler)) == 0))) {
-        return last.set;
+        std::memcmp(last.views, views, used * sizeof(VkImageView)) == 0 &&
+        std::memcmp(last.samplers, samplers, used * sizeof(VkSampler)) == 0) {
+        return record_fetch(last.set);
     }
-    uint64_t h = used ? Hash64(views, used * sizeof(VkImageView), Hash64(samplers, used * sizeof(VkSampler), used)) : 0;
+    uint64_t h = Hash64(views, used * sizeof(VkImageView), Hash64(samplers, used * sizeof(VkSampler), used));
     StageSet& entry = l.stage_sets[side][h];
     if (entry.set && entry.frame == frame_ && entry.epoch == stage_epoch_ && entry.used == used &&
-        (!used || (std::memcmp(entry.views, views, used * sizeof(VkImageView)) == 0 &&
-                   std::memcmp(entry.samplers, samplers, used * sizeof(VkSampler)) == 0))) {
-        if (used) {
-            std::memcpy(last.views, views, used * sizeof(VkImageView));
-            std::memcpy(last.samplers, samplers, used * sizeof(VkSampler));
-        }
+        std::memcmp(entry.views, views, used * sizeof(VkImageView)) == 0 &&
+        std::memcmp(entry.samplers, samplers, used * sizeof(VkSampler)) == 0) {
+        std::memcpy(last.views, views, used * sizeof(VkImageView));
+        std::memcpy(last.samplers, samplers, used * sizeof(VkSampler));
         last.set = entry.set;
         last.frame = frame_;
         last.epoch = stage_epoch_;
         last.used = used;
-        return entry.set;
+        return record_fetch(entry.set);
     }
     VkDescriptorSet set = NewSet(draw_layouts_[1 + side]);
     if (!set) return VK_NULL_HANDLE;
     VkDescriptorImageInfo images[kPsTextures];
     VkDescriptorImageInfo sampler_infos[kPsTextures];
-    for (uint32_t i = 0; i < slots; i++) {
+    for (uint32_t i = 0; i < used; i++) {
         images[i] = {VK_NULL_HANDLE, views[i], kReadOnly};
         sampler_infos[i] = {samplers[i], VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
     }
@@ -3463,7 +3733,7 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
     for (VkWriteDescriptorSet& x : w) {
         x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         x.dstSet = set;
-        x.descriptorCount = slots;
+        x.descriptorCount = used;
     }
     w[0].dstBinding = 0;
     w[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
@@ -3472,17 +3742,15 @@ VkDescriptorSet VulkanBackend::BindTextures(const State& s, const ShaderInfo& in
     w[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     w[1].pImageInfo = sampler_infos;
     vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
-    if (used) {
-        std::memcpy(entry.views, views, used * sizeof(VkImageView));
-        std::memcpy(entry.samplers, samplers, used * sizeof(VkSampler));
-        std::memcpy(last.views, views, used * sizeof(VkImageView));
-        std::memcpy(last.samplers, samplers, used * sizeof(VkSampler));
-    }
+    std::memcpy(entry.views, views, used * sizeof(VkImageView));
+    std::memcpy(entry.samplers, samplers, used * sizeof(VkSampler));
+    std::memcpy(last.views, views, used * sizeof(VkImageView));
+    std::memcpy(last.samplers, samplers, used * sizeof(VkSampler));
     entry.set = last.set = set;
     entry.frame = last.frame = frame_;
     entry.epoch = last.epoch = stage_epoch_;
     entry.used = last.used = used;
-    return set;
+    return record_fetch(set);
 }
 
 // Draws
@@ -3495,10 +3763,14 @@ void VulkanBackend::FillKeyStates(const State& s, float scale, StateKey& k) cons
     uint32_t sr = s.Reg(kRbStencilRefMask);
     if (Bits(k.depth_control, 0, 1)) k.stencil = Bits(sr, 8, 8) | Bits(sr, 16, 8) << 8;
     k.su_mode = s.Reg(kPaSuScModeCntl) & 0x9FFF;
-    if (Bits(k.su_mode, 11, 2)) {
+    bool poly_front = Bits(k.su_mode, 11, 1) && !Bits(k.su_mode, 0, 1);
+    bool poly_back = Bits(k.su_mode, 12, 1) && !Bits(k.su_mode, 1, 1);
+    if (poly_front || poly_back) {
+        uint32_t reg = poly_front ? kPaSuPolyOffsetFrontScale : kPaSuPolyOffsetFrontScale + 2;
         // the console's slope is per sixteenth of a guest pixel, the host's per host pixel
-        k.poly_offset[0] = s.RegF(kPaSuPolyOffsetFrontScale) / 16 * scale;
-        k.poly_offset[1] = s.RegF(kPaSuPolyOffsetFrontScale + 1);
+        k.poly_offset[0] = s.RegF(reg) / 16 * scale;
+        k.poly_offset[1] = s.RegF(reg + 1);
+        k.depth_float24 = Bits(s.Reg(kRbDepthInfo), 16, 1);
     }
 }
 
@@ -3542,11 +3814,13 @@ bool VulkanBackend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32
     Lane& l = L();
     uint32_t format = uint32_t(a.index32) | a.index_endian << 1;
     KeptIndices& kept = l.kept_indices[KeptSlot(a.indices, a.count, format)];
-    bool same = kept.epoch == l.upload_epoch && kept.data == a.indices && kept.count == a.count &&
-                kept.format == format;
-    if (a.fenced && same) {
+    bool match = kept.data == a.indices && kept.count == a.count && kept.format == format;
+    bool same = match && kept.epoch == l.upload_epoch;
+    bool held = OnRenderThread() && match && kept.data_epoch == data_epoch_ && UnwrittenRange(kept);
+    if (a.fenced && (same || held)) {
         if (OnRenderThread()) g_perf.idx_hits++;
         else l.idx_hits++;
+        if (held) kept.rewrites = 0;
         min = kept.min;
         max = kept.max;
         l.index_offset = kept.offset;
@@ -3559,8 +3833,17 @@ bool VulkanBackend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32
         l.idx_misses++;
         l.idx_bytes += a.count * 4ull;
     }
-    Alloc ib = Take(DataRing(), a.count * 4, 4);
+    Alloc ib = TakeData(a.count * 4, 4);
     if (!ib.cpu) return false;
+    uint32_t rewrites = match ? kept.rewrites : 0;
+    uint64_t src_bytes = uint64_t(a.count) * (a.index32 ? 4u : 2u);
+    if (a.fenced) {
+        kept = {a.indices, a.count, format, l.upload_epoch, uint32_t(ib.offset), 0, 0,
+                OnRenderThread() ? data_epoch_ : 0, false, 0, 0, 0, 0, rewrites};
+        if (OnRenderThread() && src_bytes >= 64 && rewrites < kRewritesWatched) {
+            WatchRange(kept, a.indices, src_bytes);
+        }
+    }
     auto* out = reinterpret_cast<uint32_t*>(ib.cpu);
     xenos::Endian e = xenos::Endian(a.index_endian);
     bool swap16 = e == xenos::Endian::Swap8In16;  // of the swaps only 8 in 16 stays within a 16 bit index
@@ -3571,7 +3854,10 @@ bool VulkanBackend::UploadDirectIndices(const DrawArgs& a, uint32_t& min, uint32
     max = r.max;
     l.index_buffer = ib.buffer;
     l.index_offset = ib.offset;
-    if (a.fenced) kept = {a.indices, a.count, format, l.upload_epoch, uint32_t(ib.offset), min, max};
+    if (a.fenced) {
+        kept.min = min;
+        kept.max = max;
+    }
     return true;
 }
 
@@ -3581,7 +3867,9 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
     Lane& l = L();
     ChunkRing& data_ring = DataRing();
     count = a.count;
-    l.index_buffer = data_ring.chunks.empty() ? VK_NULL_HANDLE : data_ring.chunks[data_ring.at].buffer;
+    l.index_buffer = OnRenderThread()
+                         ? persistent_data_[data_cur_].buffer
+                         : (data_ring.chunks.empty() ? VK_NULL_HANDLE : data_ring.chunks[data_ring.at].buffer);
     D3D_PRIMITIVE_TOPOLOGY direct;
     if (a.indices && DirectTopology(a.prim, direct)) {
         switch (a.prim) {
@@ -3655,7 +3943,7 @@ bool VulkanBackend::UploadIndices(const DrawArgs& a, VkPrimitiveTopology& topo, 
         l.idx_misses++;
         l.idx_bytes += list.size() * 4ull;
     }
-    Alloc ib = Take(data_ring, list.size() * 4, 4);
+    Alloc ib = TakeData(list.size() * 4, 4);
     if (!ib.cpu) return false;
     std::memcpy(ib.cpu, list.data(), list.size() * 4);
     l.index_buffer = ib.buffer;
@@ -3678,18 +3966,24 @@ void VulkanBackend::UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint3
         auto key = std::make_pair(sf.data, stride);
         auto it = std::find_if(copied.begin(), copied.end(), [&](const auto& c) { return c.first == key; });
         if (it == copied.end()) {
-            // a shader computing its fetch indices may read any vertex of a stream
-            int64_t low = vs.fetch_anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
-            int64_t high = vs.fetch_anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
+            // a fetch at an index the shader computed may read any vertex of its stream; the rest read the draw's
+            bool anywhere = false;
+            for (size_t j = 0; j < vs.fetches.size(); j++) {
+                anywhere = anywhere || (vs.fetches[j].anywhere && a.streams[j].data == sf.data);
+            }
+            int64_t low = anywhere ? 0 : std::max<int64_t>(int64_t(min) + a.base_vertex, 0);
+            int64_t high = anywhere ? UINT32_MAX : std::max<int64_t>(int64_t(max) + a.base_vertex + 1, 0);
             uint64_t first = std::max<uint64_t>(uint64_t(low) * stride, sf.first);
             uint64_t end = std::min<uint64_t>(uint64_t(high) * stride, sf.size);
             uint64_t bytes = end > first ? end - first : 0;
             KeptVertices& kept = l.kept_vertices[KeptSlot(sf.data, first, end)];
-            bool same = kept.epoch == l.upload_epoch && kept.data == sf.data && kept.first == first &&
-                        kept.end == end;
-            if (a.fenced && same) {
+            bool match = kept.data == sf.data && kept.first == first && kept.end == end;
+            bool same = match && kept.epoch == l.upload_epoch;
+            bool held = OnRenderThread() && match && kept.data_epoch == data_epoch_ && UnwrittenRange(kept);
+            if (a.fenced && (same || held)) {
                 if (OnRenderThread()) g_perf.vtx_hits++;
                 else l.vtx_hits++;
+                if (held) kept.rewrites = 0;
                 copied.emplace_back(key, uint32_t(kept.offset - first));
             } else {
                 if (OnRenderThread()) {
@@ -3699,9 +3993,17 @@ void VulkanBackend::UploadStreams(const DrawArgs& a, const ShaderInfo& vs, uint3
                     l.vtx_misses++;
                     l.vtx_bytes += bytes;
                 }
-                Alloc v = Take(DataRing(), std::max<uint64_t>(bytes, 16), ssbo_align_);
-                if (a.fenced) kept = {sf.data, first, end, l.upload_epoch, uint32_t(v.offset)};
-                if (bytes && v.cpu) std::memcpy(v.cpu, sf.data + (first - sf.first), size_t(bytes));
+                Alloc v = TakeData(std::max<uint64_t>(bytes, 16), ssbo_align_);
+                const uint8_t* from = sf.data + (first - sf.first);
+                if (a.fenced && v.cpu) {
+                    uint32_t rewrites = match ? kept.rewrites : 0;
+                    kept = {sf.data, first, end, l.upload_epoch, uint32_t(v.offset),
+                            OnRenderThread() ? data_epoch_ : 0, false, 0, 0, 0, 0, rewrites};
+                    if (OnRenderThread() && bytes >= 64 && rewrites < kRewritesWatched) {
+                        WatchRange(kept, from, bytes);
+                    }
+                }
+                if (bytes && v.cpu) std::memcpy(v.cpu, from, size_t(bytes));
                 copied.emplace_back(key, uint32_t(v.offset - first));
             }
             it = copied.end() - 1;
@@ -3771,8 +4073,10 @@ void VulkanBackend::BindFloats(ShaderStage stage, const uint8_t* be, const uint6
 // float, bool and loop constants come big endian from the title's banks: swapped as they go up
 void VulkanBackend::BindConstants(const State& s, const DrawConstants& c) {
     static const uint64_t kNone[2] = {};
+    static const uint64_t kAll[2] = {~0ull, ~0ull};
     BindFloats(ShaderStage::Vertex, s.consts, s.vs->info.constants);
-    BindFloats(ShaderStage::Pixel, s.consts + kConstBytes, s.ps ? s.ps->info.constants : kNone);
+    bool all_ps = ext_ && ext_->NeedsConstants();
+    BindFloats(ShaderStage::Pixel, s.consts + kConstBytes, all_ps ? kAll : (s.ps ? s.ps->info.constants : kNone));
     uint32_t flow[sizeof(FlowConstants) / 4];
     for (uint32_t i = 0; i < 8; i++) flow[i] = Be32(s.bools + i * 4);
     for (uint32_t i = 0; i < 32; i++) flow[8 + i] = Be32(s.loops + i * 4);
@@ -3784,9 +4088,9 @@ void VulkanBackend::BindConstants(const State& s, const DrawConstants& c) {
 VkDescriptorSet VulkanBackend::DrawSet() {
     Lane& l = L();
     ChunkRing& cr = ConstsRing();
-    ChunkRing& dr = DataRing();
     VkBuffer consts = cr.chunks[cr.at].buffer;
-    VkBuffer data = dr.chunks[dr.at].buffer;
+    VkBuffer data = OnRenderThread() ? persistent_data_[data_cur_].buffer : DataRing().chunks[DataRing().at].buffer;
+    if (!data) return VK_NULL_HANDLE;
     if (l.draw_set && l.draw_set_buffers[0] == consts && l.draw_set_buffers[1] == data) return l.draw_set;
     VkDescriptorSet set = NewSet(draw_layouts_[0]);
     if (!set) return VK_NULL_HANDLE;
@@ -3858,10 +4162,22 @@ void VulkanBackend::SetDynamicState(const State& s, const StateKey& k, const Bou
         vkCmdSetCullMode(cmd, cull);
         vkCmdSetFrontFace(cmd, front);
     }
-    // the console's offset is in 24 bit depth units; negated for reversed depth
-    bool biased = Bits(m, 11, 2);
-    float constant = biased ? -k.poly_offset[1] * 16777216.0f : 0;
-    float slope = biased ? -k.poly_offset[0] : 0;
+    bool poly_front = Bits(m, 11, 1) && !Bits(m, 0, 1);
+    bool poly_back = Bits(m, 12, 1) && !Bits(m, 1, 1);
+    bool biased = poly_front || poly_back;
+    float constant = 0;
+    float slope = 0;
+    if (biased) {
+        // Round non-zero guest polygon offsets up to host D32_FLOAT ULPs (D24FS8 in multiples of 8); negated for reversed depth
+        constexpr float kUnorm24 = float((1u << 24) - 1);
+        constexpr float kFloat24 = float(1u << 21);  // (1 << (21 + 3)) / 8
+        float mag = std::fabs(k.poly_offset[1]);
+        int32_t ulps = int32_t(std::ceil(mag * (k.depth_float24 ? kFloat24 : kUnorm24)));
+        if (k.depth_float24) ulps <<= 3;
+        if (k.poly_offset[1] < 0.0f) ulps = -ulps;
+        constant = float(-ulps);
+        slope = -k.poly_offset[0];
+    }
     float bias[3] = {biased ? 1.0f : 0.0f, constant, slope};
     if (Latch(l.binds.bias, bias)) {
         vkCmdSetDepthBiasEnable(cmd, biased);
@@ -3967,10 +4283,10 @@ void VulkanBackend::PrepareTextures(const State& s, const ShaderInfo& info, Shad
     }
 }
 
-size_t VulkanBackend::DrawBatchLanes(size_t count) const {
-    if ((ext_ && !ext_->SupportsDrawBatch()) || cap_ || !open_queries_.empty()) return 1;
-    size_t lanes = std::min<size_t>(kLanes - 1, count / kLaneDraws);
-    return lanes >= 2 ? lanes : 1;
+size_t VulkanBackend::DrawBatchLanes(size_t) const {
+    // Keep all draws on the render thread in a single render pass & single vkQueueSubmit2 per frame:
+    // avoids 6x MSAA 8x CB/DB render-pass splits, mid-frame WDDM submits, and per-lane upload duplication.
+    return 1;
 }
 
 void VulkanBackend::DrawBatchRun(size_t count, size_t lanes,
@@ -4139,10 +4455,17 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         BindTargets(s, ps_info, bound);
     }
     FillKeyStates(s, bound.scale, k);
+    GpuPassMark(bound.rt ? (bound.ds ? GpuPass::Scene : GpuPass::Color) : GpuPass::Shadow,
+                uint64_t(uintptr_t(bound.rt)) ^ uint64_t(uintptr_t(bound.ds)) * 31,
+                uint32_t(std::ceil(bound.w * bound.scale)), uint32_t(std::ceil(bound.h * bound.scale)));
     if (!bound.ds) k.depth_control = 0;
     DrawConstants c{};
     FillDrawConstants(s, bound.w, bound.h, bound.scale, c);
     c.base_vertex = a.base_vertex;
+    bool tested = Bits(s.Reg(kRbDepthControl), 0, 2) != 0;
+    c.resolved_ps = l.draw_resolves[1].slots;
+    c.resolve_shift = l.draw_resolves[1].shift;
+    c.point_ps = tested ? 0 : l.draw_resolves[1].point;
     if (ext_ && ext_->NeedsConstants()) ext_->Constants(nullptr, c.ext, nullptr, 0);
     {
         ScopedTimer const_timer(g_perf.const_ns, perf);
@@ -4188,6 +4511,7 @@ void VulkanBackend::Draw(const State& s, const DrawArgs& a) {
         last_scene_ds_.store(bound.ds, std::memory_order_release);
     }
     if (ext_ && ext_->PreHudPostProcess() && bound.rt) {
+        GpuPassMark(GpuPass::Post, 0, 0, 0);
         RunPreHudPostProcess(bound.rt);
     }
     if (cap_) {
@@ -4247,14 +4571,21 @@ void VulkanBackend::Clear(const State& s, uint32_t flags, const float color[4], 
 // D3D Resolve: the target's rect to the texture at dst_base, held on the host and read in place of guest memory
 void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     ScopedTimer res_timer(g_perf.resolve_ns);
+    GpuPassMark(GpuPass::Resolve, 0, 0, 0);
     g_perf.resolves++;
     uint32_t height = std::max<uint32_t>(TargetHeight(s), uint32_t(r.rect.y2));
     Target* src = r.source < 4 ? ColorTarget(s, r.source, height) : DepthTarget(s, height);
     if (src) ApplySpanClear(*src);
     const xenos::FormatInfo& fi = xenos::Info(xenos::TexFormat(r.dst_format));
     if (src && cap_) {
-        std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
-                     src->surface.base, r.dst_base, r.dst_format);
+        if (r.dst_faces > 1) {
+            std::fprintf(cap_, "%04u resolve %s %u to %08X format %u slice %u/%u\n", cap_i_,
+                         src->depth ? "depth" : "colour", src->surface.base, r.dst_base, r.dst_format, r.dst_face,
+                         r.dst_faces);
+        } else {
+            std::fprintf(cap_, "%04u resolve %s %u to %08X format %u\n", cap_i_, src->depth ? "depth" : "colour",
+                         src->surface.base, r.dst_base, r.dst_format);
+        }
         std::fprintf(cap_, "     rect %d %d %d %d at %d %d bias %d clear %X colour %g %g %g %g z %g\n", r.rect.x1,
                      r.rect.y1, r.rect.x2, r.rect.y2, r.dst_x, r.dst_y, r.exp_bias, r.clear, r.clear_color[0],
                      r.clear_color[1], r.clear_color[2], r.clear_color[3], r.clear_z);
@@ -4266,10 +4597,19 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     if (src && fi.block == 1 && fi.convert != xenos::Convert::Unsupported && Vk(fi.host) != VK_FORMAT_UNDEFINED) {
         uint32_t w = std::max(r.dst_pitch, 1u);
         uint32_t h = std::max(r.dst_height, 1u);
-        Resolved& dst = EnsureResolved(ResolvedKey(r.dst_base, 0), fi.host, w, h, src->scale, r.dst_faces);
+        DXGI_FORMAT resolve_fmt = fi.host;
+        if (!src->depth && src->fmt == VK_FORMAT_R16G16B16A16_SFLOAT &&
+            Vk(ColorFormat(src->surface.format)) != src->fmt && fi.host == DXGI_FORMAT_R8G8B8A8_UNORM &&
+            cpu_reads_.find(r.dst_base) == cpu_reads_.end()) {
+            resolve_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        }
+        Resolved& dst =
+            EnsureResolved(ResolvedKey(r.dst_base, 0), resolve_fmt, w, h, src->scale, r.dst_faces, r.dst_cube);
         dst.copied = -1;
+        dst.depth = src->depth;
         if (dst.img.image) {
             CopyResolve(*src, dst, r);
+            stage_epoch_++;
             if (src->depth && w >= guest_w_ && h >= guest_h_) {
                 last_resolved_depth_.store(&dst, std::memory_order_release);
             }
@@ -4291,23 +4631,24 @@ void VulkanBackend::Resolve(const State& s, const ResolveArgs& r) {
     }
 }
 
-bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, float scale) {
-    return r.img.image && r.format == format && r.width == w && r.height == h && r.faces == faces && r.scale == scale;
+bool Fits(const Resolved& r, DXGI_FORMAT format, uint32_t w, uint32_t h, uint32_t faces, bool cube, float scale) {
+    return r.img.image && r.format == format && r.width == w && r.height == h && r.faces == faces && r.cube == cube &&
+           r.scale == scale;
 }
 
 // the host texture read in place of guest memory; an address taking turns between formats or sizes (a depth and a
 // colour resolve to one address each frame) keeps its other textures instead of making them every time
 Resolved& VulkanBackend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32_t w, uint32_t h, float scale,
-                                        uint32_t faces) {
-    constexpr size_t kSpares = 2;
+                                        uint32_t faces, bool cube) {
+    constexpr size_t kSpares = 8;
     scale = EdgeScale(scale, w, h);
     Resolved& dst = resolved_[key];
-    if (Fits(dst, format, w, h, faces, scale)) return dst;
+    if (Fits(dst, format, w, h, faces, cube, scale)) return dst;
     for (auto it = spare_resolved_.find(key); it != spare_resolved_.end() && it->first == key;) {
         auto next = std::next(it);
         if (it->second.scale != scale) {
             DropSpare(it);
-        } else if (Fits(it->second, format, w, h, faces, scale)) {
+        } else if (Fits(it->second, format, w, h, faces, cube, scale)) {
             std::swap(dst, it->second);
             return dst;
         }
@@ -4322,13 +4663,14 @@ Resolved& VulkanBackend::EnsureResolved(uint64_t key, DXGI_FORMAT format, uint32
     dst.width = w;
     dst.height = h;
     dst.faces = faces;
+    dst.cube = cube;
     dst.scale = scale;
     ImageDesc d;
     d.format = Vk(format);
     d.w = std::max(uint32_t(std::ceil(w * scale)), 1u);
     d.h = std::max(uint32_t(std::ceil(h * scale)), 1u);
     d.layers = faces;
-    d.cube = faces == 6;
+    d.cube = cube;
     d.usage = kTargetUsage | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     if (!CreateImage(d, dst.img)) dst.img = {};
     return dst;
@@ -4386,7 +4728,11 @@ void VulkanBackend::Copy(const CopyArgs& c) {
     float scale = from->second.scale;
     Resolved& out = EnsureResolved(ResolvedKey(dst.base, 0), host, dst.width, dst.height, scale);
     out.copied = int32_t(dst.format);
-    if (out.img.image) CopyResolved(resolved_[ResolvedKey(src.base, 0)], out, sr, dr);
+    out.depth = false;
+    if (out.img.image) {
+        CopyResolved(resolved_[ResolvedKey(src.base, 0)], out, sr, dr);
+        stage_epoch_++;
+    }
 }
 
 // from's rect over to's, filtered as D3DX's linear and box filters do
@@ -4399,8 +4745,11 @@ void VulkanBackend::CopyResolved(Resolved& from, Resolved& to, const Rect& src, 
     c.opts[1] = 1;  // alpha kept
     c.opts[2] = 1;  // one tap
     c.opts[3] = 1;
-    float ts = to.scale;
-    VkViewport vp{dst.x1 * ts, dst.y1 * ts, (dst.x2 - dst.x1) * ts, (dst.y2 - dst.y1) * ts, 0, 1};
+    float x1 = std::floor(dst.x1 * to.scale);
+    float y1 = std::floor(dst.y1 * to.scale);
+    float x2 = std::ceil(dst.x2 * to.scale);
+    float y2 = std::ceil(dst.y2 * to.scale);
+    VkViewport vp{x1, y1, x2 - x1, y2 - y1, 0, 1};
     RECT sc{0, 0, LONG(to.img.w), LONG(to.img.h)};
     Transition(from.img, kReadOnly);
     VkImageView source = View(from.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle);
@@ -4459,6 +4808,29 @@ void VulkanBackend::LandCpuReads() {
 }
 
 void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r) {
+    uint32_t face = std::min(r.dst_face, dst.faces - 1);
+    if (!src.depth && r.exp_bias == 0 && !r.swap && r.dst_x == 0 && r.dst_y == 0 && r.rect.x1 == 0 && r.rect.y1 == 0 &&
+        r.rect.x2 == int32_t(src.width) && r.rect.y2 == int32_t(src.height) && dst.width == src.width &&
+        dst.height == src.height && src.scale == dst.scale && src.img.w == dst.img.w && src.img.h == dst.img.h &&
+        src.img.format == dst.img.format && dst.img.samples == 1) {
+        EndRendering();
+        Transition(src.img, kCopySource);
+        Transition(dst.img, kCopyDest);
+        if (src.samples > 1) {
+            VkImageResolve reg{};
+            reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, face, 1};
+            reg.extent = {dst.img.w, dst.img.h, 1};
+            vkCmdResolveImage(Cmd(), src.img.image, kCopySource, dst.img.image, kCopyDest, 1, &reg);
+        } else {
+            VkImageCopy reg{};
+            reg.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, face, 1};
+            reg.extent = {dst.img.w, dst.img.h, 1};
+            vkCmdCopyImage(Cmd(), src.img.image, kCopySource, dst.img.image, kCopyDest, 1, &reg);
+        }
+        return;
+    }
     bool ms = src.samples > 1;
     Pass pass = ms ? Pass::ResolveMs : Pass::Resolve;
     // source in its own host pixels; destination in whole host pixels by HostRect's rule, so tiled resolves meet
@@ -4480,7 +4852,6 @@ void VulkanBackend::CopyResolve(Target& src, Resolved& dst, const ResolveArgs& r
     VkViewport vp{float(to.left), float(to.top), float(to.right - to.left), float(to.bottom - to.top), 0, 1};
     RECT sc{0, 0, LONG(dst.img.w), LONG(dst.img.h)};
     Transition(src.img, kReadOnly);
-    uint32_t face = std::min(r.dst_face, dst.faces - 1);
     VkImageView view = dst.img.layers.empty() ? dst.img.attach : dst.img.layers[face];
     RunPass(pass, dst.img, view, dst.img.format, src.read_view, c, vp, sc);
 }
@@ -4877,7 +5248,7 @@ void VulkanBackend::RunPreHudPostProcess(Target* rt) {
     PostProcessConstants ppc;
     FillPostProcessConstants(ppc, rt->w, rt->h, depth_w, depth_h, has_depth, reversed_z, cam_vel_x_, cam_vel_y_,
                              s.motion_blur_strength, s.motion_blur, s.dof_strength, want_dof);
-    Alloc cb = Take(CurrentFrame().consts, sizeof(ppc), ubo_align_);
+    Alloc cb = Take(ConstsRing(), sizeof(ppc), ubo_align_);
     if (!cb.cpu) return;
     std::memcpy(cb.cpu, &ppc, sizeof(ppc));
 
@@ -4971,8 +5342,8 @@ void VulkanBackend::RenderUi(uint32_t index) {
     Unbind();
 }
 
-void VulkanBackend::BlitToSwapHdr(VkImageView src, uint32_t tex_w, uint32_t tex_h, uint32_t w, uint32_t h,
-                                  bool has_ui, uint32_t index) {
+void VulkanBackend::BlitToSwapHdr(VkImageView src, uint32_t swizzle, uint32_t tex_w, uint32_t tex_h, uint32_t w,
+                                  uint32_t h, bool has_ui, uint32_t index) {
     if (!EnsureHdrPass()) return;
     float aspect = app::Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
     float vw = std::min(float(swap_w_), swap_h_ * aspect);
@@ -4980,9 +5351,10 @@ void VulkanBackend::BlitToSwapHdr(VkImageView src, uint32_t tex_w, uint32_t tex_
     uint32_t out_w = std::max(1u, uint32_t(std::lround(vw)));
     uint32_t out_h = std::max(1u, uint32_t(std::lround(vh)));
     if (app::Get().fsr && src && w > 0 && h > 0 && w <= out_w && h <= out_h) {
-        if (RunFsr1(src, kIdentitySwizzle, tex_w, tex_h, w, h, out_w, out_h, true, 0, 0, fsr_rt_[1],
+        if (RunFsr1(src, swizzle, tex_w, tex_h, w, h, out_w, out_h, true, 0, 0, fsr_rt_[1],
                     fsr_rt_[1].attach, out_w, out_h)) {
             src = fsr_rt_[1].view;
+            swizzle = kIdentitySwizzle;
             tex_w = w = out_w;
             tex_h = h = out_h;
         }
@@ -4994,14 +5366,20 @@ void VulkanBackend::BlitToSwapHdr(VkImageView src, uint32_t tex_w, uint32_t tex_
     const app::Settings& s = app::Get();
     float paper = float(std::clamp(s.hdr_paper_white, 80u, 500u));
     float peak = std::max(float(std::clamp(s.hdr_peak_nits, 300u, 4000u)), paper);
-    float cb[12] = {
-        vx / float(swap_w_), vy / float(swap_h_), vw / float(swap_w_), vh / float(swap_h_),
-        uv_sx, uv_sy, 0.0f, 0.0f,
-        paper, peak, has_ui ? 1.0f : 0.0f, 0.0f,
+    struct {
+        float game_rect[4];
+        float uv_scale[4];
+        float opts[4];
+        uint32_t swz[4];
+    } cb = {
+        {vx / float(swap_w_), vy / float(swap_h_), vw / float(swap_w_), vh / float(swap_h_)},
+        {uv_sx, uv_sy, 0.0f, 0.0f},
+        {paper, peak, has_ui ? 1.0f : 0.0f, 0.0f},
+        {swizzle, 0, 0, 0},
     };
     Alloc a = Take(CurrentFrame().consts, sizeof(cb), ubo_align_);
     if (!a.cpu) return;
-    std::memcpy(a.cpu, cb, sizeof(cb));
+    std::memcpy(a.cpu, &cb, sizeof(cb));
     Image& bb = swap_images_[index];
     BeginRendering(bb, bb.attach);
     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, hdr_pipeline_);
@@ -5035,6 +5413,7 @@ void VulkanBackend::BlitToSwapHdr(VkImageView src, uint32_t tex_w, uint32_t tex_
 
 // the frame and the UI into the swap chain image, then shown; a minimized window shows nothing
 void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
+    GpuPassMark(GpuPass::Present, 0, 0, 0);
     uint32_t index = 0;
     bool shown = ResizeSwap() && Acquire(index);
     if (!shown) {
@@ -5065,19 +5444,21 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
                 has_ui = true;
             }
         }
-        ClearSwapImage(bb);
         auto resolved = resolved_.find(ResolvedKey(t.base, 0));
         if (resolved != resolved_.end() && resolved->second.img.image) {
             Resolved& r = resolved->second;
             uint32_t w = uint32_t(std::ceil(r.width * r.scale));
             uint32_t h = uint32_t(std::ceil(r.height * r.scale));
             Transition(r.img, kReadOnly);
-            BlitToSwapHdr(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), r.img.w, r.img.h, w, h, has_ui, index);
+            BlitToSwapHdr(View(r.img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), r.img.w, r.img.h, w, h,
+                          has_ui, index);
         } else if (Texture* tex = EnsureTexture(t)) {
-            BlitToSwapHdr(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), tex->img.w, tex->img.h, t.width,
-                          t.height, has_ui, index);
+            BlitToSwapHdr(View(tex->img, VK_IMAGE_VIEW_TYPE_2D, kIdentitySwizzle), Swizzle(t), tex->img.w, tex->img.h,
+                          t.width, t.height, has_ui, index);
         } else if (has_ui) {
-            BlitToSwapHdr(VK_NULL_HANDLE, 1, 1, 1, 1, true, index);
+            BlitToSwapHdr(VK_NULL_HANDLE, kIdentitySwizzle, 1, 1, 1, 1, true, index);
+        } else {
+            ClearSwapImage(bb);
         }
         if (ext_) ext_->Presenting(ext_ctx_);
     } else {
@@ -5099,6 +5480,7 @@ void VulkanBackend::ShowFrame(const xenos::TextureFetch& t) {
     }
     Transition(bb, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     Presenting p{CurrentFrame().acquired, rendered_[index]};
+    GpuPassEnd();
     Submit(false, &p);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -5139,9 +5521,11 @@ void VulkanBackend::Present(const uint32_t front[6]) {
         frame_textures_.clear();
     }
     RecycleFrame(CurrentFrame());
+    GpuFrameCollect();
     {
         ScopedTimer post_timer(g_perf.post_present_ns, perf);
         Begin();
+        GpuFrameBegin();
         LandCpuReads();
         if (texturedumper::Update()) ReleasePackTextures();
     }
@@ -5163,7 +5547,12 @@ void VulkanBackend::Present(const uint32_t front[6]) {
         g_perf_apply_ns.store(0, std::memory_order_relaxed);
         g_perf_max_draw_run_sum.store(0, std::memory_order_relaxed);
     } else if (perf_now) {
-        LogPerf();
+        std::string logged;
+        LogPerf(&logged);
+        if (!logged.empty()) {
+            std::string gpu = gpu_seg_.Report();
+            if (!gpu.empty()) LOGR("perf: %s", gpu.c_str());
+        }
     }
     was_perf = perf_now;
     // new pipelines reach the cache file within a minute, the game may quit without the renderer going
