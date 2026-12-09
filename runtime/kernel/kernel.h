@@ -252,6 +252,7 @@ uint32_t XexHeaderField(uint32_t key);  // as RtlImageXexHeaderField on the titl
 bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, const std::string& xex_name,
           const std::string& game_dir, const std::string& data_dir);
 const xex::Image& LoadedImage();
+bool TitleUpdated();  // the image runs patched by a title update package
 [[noreturn]] void Shutdown(int code);
 // XamLoaderLaunchTitle: the executable named exe beside this one takes over (app::HandOver), this one when exe is
 // null or missing

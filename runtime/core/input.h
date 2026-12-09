@@ -35,6 +35,7 @@ enum Button : uint16_t {
 
 void Init();  // window thread, before boot; the game code window starts it earlier
 uint16_t HeldOnAnyController();  // face buttons as kA/kB/kX/kY masks, GameInfo::pad left out
+Pad HeldOnAnyControllerPad();  // every controller's buttons and triggers together, sticks and GameInfo::pad left out
 bool AnyConnected();
 bool PadConnected(int slot);  // controller slot 0-3, as the settings name them
 // the controller the settings put on that port, then GameInfo::pad

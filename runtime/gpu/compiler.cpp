@@ -14,6 +14,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
@@ -21,6 +22,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 #include "app/app.h"
 #include "core/log.h"
@@ -66,11 +68,21 @@ struct Shaders {
     ShaderTarget target = ShaderTarget::Dxil;
 };
 
+struct Job {
+    std::function<void()> run;
+    const Wanted* wanted = nullptr;  // a shader build's
+    bool later = false;
+};
+
 struct Pool {
     std::mutex lock;
     std::condition_variable wake;
-    std::deque<std::function<void()>> jobs;
+    std::deque<Job> first;
+    std::deque<Job> jobs;
     bool started = false;
+    bool boost_started = false;
+    std::atomic<bool> boost_raises{false};  // spare cores: build threads run at normal priority while boosted
+    std::atomic<uint64_t> boost_until{0};  // GetTickCount64 the boost ends at
 };
 
 // never freed: build threads may still run at exit
@@ -264,21 +276,92 @@ void Add(ShaderTarget target, uint64_t key, uint64_t check, const std::vector<ui
     if (s.file != INVALID_HANDLE_VALUE) Append(s.file, &s.data[at], sizeof(r) + r.size);
 }
 
-void Run() {
-    SetThreadDescription(GetCurrentThread(), L"shader build");
-    // the game's threads come first: builds only take what they leave
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+// shaders before plain jobs, motion variants after the other shaders, then the one a draw asked for last
+std::pair<int, uint64_t> Rank(const Job& j) {
+    if (!j.wanted) return {0, 0};
+    return {j.later ? 1 : 2, j.wanted->load(std::memory_order_relaxed)};
+}
+
+// under p.lock
+std::function<void()> Take(Pool& p) {
+    bool first = !p.first.empty();
+    std::deque<Job>& from = first ? p.first : p.jobs;
+    auto best = from.begin();
+    if (!first) {
+        for (auto it = from.begin(); it != from.end(); ++it) {
+            if (Rank(*it) > Rank(*best)) best = it;
+        }
+    }
+    std::function<void()> job = std::move(best->run);
+    from.erase(best);
+    return job;
+}
+
+// Pipelines: the thread kept for pipelines, so they never wait behind a shader compile; Boost: one that builds only
+// while a title waits on its builds
+enum class Builder { Shaders, Pipelines, Boost };
+
+bool Boosted(const Pool& p) { return GetTickCount64() < p.boost_until.load(std::memory_order_relaxed); }
+
+// boosted with cores to spare: every build thread at normal priority, the pipeline thread on shaders too
+bool Raised(const Pool& p) { return Boosted(p) && p.boost_raises.load(std::memory_order_relaxed); }
+
+// under p.lock
+bool HasWork(const Pool& p, Builder kind) {
+    if (kind == Builder::Boost && !Boosted(p)) return false;
+    return !p.first.empty() || ((kind != Builder::Pipelines || Raised(p)) && !p.jobs.empty());
+}
+
+void Run(Builder kind) {
+    SetThreadDescription(GetCurrentThread(), kind == Builder::Pipelines ? L"pipeline build" : L"shader build");
     Pool& p = P();
+    int priority = THREAD_PRIORITY_ERROR_RETURN;
     for (;;) {
         std::function<void()> job;
         {
             std::unique_lock lock(p.lock);
-            p.wake.wait(lock, [&] { return !p.jobs.empty(); });
-            job = std::move(p.jobs.front());
-            p.jobs.pop_front();
+            p.wake.wait(lock, [&] { return HasWork(p, kind); });
+            job = Take(p);
         }
+        // the game's threads come first: builds only take what they leave, unless the game waits on them
+        int want = Raised(p) ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_BELOW_NORMAL;
+        if (want != priority) SetThreadPriority(GetCurrentThread(), want);
+        priority = want;
         job();
     }
+}
+
+// a core in two, past the title's busiest threads; more made the game stutter at full CPU
+int BuildThreads() { return std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6); }
+
+constexpr uint64_t kBuildBytes = 256ull << 20;  // a DXC compile's peak memory, with room to spare
+
+// build threads while the title waits: cores past the title's (two on four threads or fewer, so its screen keeps
+// moving), no more than free memory holds
+int BoostedThreads() {
+    int cores = int(std::thread::hardware_concurrency());
+    int title_cores = cores <= 4 ? 2 : 1;
+    MEMORYSTATUSEX m{sizeof(m)};
+    uint64_t by_memory = GlobalMemoryStatusEx(&m) ? m.ullAvailPhys / kBuildBytes : 0;
+    return int(std::min<uint64_t>(uint64_t(std::max(cores - title_cores, 0)), by_memory));
+}
+
+void Queue(Job job, bool first) {
+    Pool& p = P();
+    {
+        std::lock_guard lock(p.lock);
+        if (first) p.first.push_front(std::move(job));
+        else p.jobs.push_back(std::move(job));
+        if (!p.started) {
+            p.started = true;
+            int n = BuildThreads();
+            for (int i = 0; i < n; i++) std::thread(Run, Builder::Shaders).detach();
+            std::thread(Run, Builder::Pipelines).detach();
+            LOGR("shader build threads: %d, plus one for pipelines", n);
+        }
+    }
+    // the pipeline thread may be the one woken, so a shader wakes every thread
+    p.wake.notify_all();
 }
 
 }  // namespace
@@ -328,21 +411,36 @@ bool CompileHlsl(const std::string& hlsl, const wchar_t* profile, std::vector<ui
     return true;
 }
 
-void Post(std::function<void()> job, bool first) {
+void Post(std::function<void()> job, bool first) { Queue(Job{std::move(job)}, first); }
+
+void Want(Wanted& wanted) {
+    uint64_t now = GetTickCount64();
+    if (wanted.load(std::memory_order_relaxed) != now) wanted.store(now, std::memory_order_relaxed);
+}
+
+void PostShader(std::function<void()> job, const Wanted& wanted, bool later) {
+    Queue(Job{std::move(job), &wanted, later}, false);
+}
+
+void BoostBuilds(uint32_t ms) {
     Pool& p = P();
+    bool waking = false;
     {
         std::lock_guard lock(p.lock);
-        if (first) p.jobs.push_front(std::move(job));
-        else p.jobs.push_back(std::move(job));
-        if (!p.started) {
-            p.started = true;
-            // a core in two, past the title's busiest threads; more made the game stutter at full CPU
-            int n = std::clamp(int(std::thread::hardware_concurrency()) / 2 - 2, 1, 6);
-            for (int i = 0; i < n; i++) std::thread(Run).detach();
-            LOGR("shader build threads: %d", n);
+        waking = !Boosted(p);
+        p.boost_until = GetTickCount64() + ms;
+        if (!p.boost_started) {
+            p.boost_started = true;
+            // the shader threads and the pipeline thread already run
+            int boosted = BoostedThreads();
+            int extra = std::max(boosted - BuildThreads() - 1, 0);
+            p.boost_raises = boosted >= BuildThreads() + 1;
+            for (int i = 0; i < extra; i++) std::thread(Run, Builder::Boost).detach();
+            LOGR("shader build threads: %d more while the title waits on its builds%s", extra,
+                 p.boost_raises ? ", at normal priority" : "");
         }
     }
-    p.wake.notify_one();
+    if (waking) p.wake.notify_all();
 }
 
 }  // namespace gpu

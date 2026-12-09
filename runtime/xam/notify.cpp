@@ -1,6 +1,5 @@
 #include <deque>
 #include <mutex>
-#include <utility>
 
 #include "xam/xam.h"
 
@@ -13,10 +12,16 @@ namespace {
 constexpr uint32_t kAreaSystem = 0x1;
 constexpr uint32_t kSignedInUsers = 0x1;  // user 0
 
+struct Note {
+    uint32_t id;
+    uint32_t param;
+    bool held;  // hidden until a poll finds nothing else
+};
+
 // a listener is a waitable event, set while notifications wait in its queue
 struct Listener : Object {
     uint64_t mask = 0;
-    std::deque<std::pair<uint32_t, uint32_t>> queue;  // id, param
+    std::deque<Note> queue;
     Listener() : Object(ObjType::Event) { notification = true; }
 };
 
@@ -26,23 +31,26 @@ std::vector<std::weak_ptr<Listener>> g_listeners;
 // an id's area is its top bits
 uint64_t AreaOf(uint32_t id) { return 1ull << (id >> 25); }
 
-void Push(Listener& l, uint32_t id, uint32_t param) {
+void Push(Listener& l, uint32_t id, uint32_t param, bool held = false) {
     if (!(l.mask & AreaOf(id))) return;
-    l.queue.emplace_back(id, param);
+    l.queue.push_back({id, param, held});
     SetEvent(l);
+}
+
+void PushAll(uint32_t id, uint32_t param, bool held) {
+    std::lock_guard<std::mutex> lock(g_lock);
+    for (auto& w : g_listeners)
+        if (auto l = w.lock()) Push(*l, id, param, held);
 }
 
 }  // namespace
 
-void Notify(uint32_t id, uint32_t param) {
-    std::lock_guard<std::mutex> lock(g_lock);
-    for (auto& w : g_listeners)
-        if (auto l = w.lock()) Push(*l, id, param);
-}
+void Notify(uint32_t id, uint32_t param) { PushAll(id, param, false); }
 
+// titles drain their queue each frame and wait to see the UI open, so the close comes a poll later
 void ShowUi() {
-    Notify(kNotifyUi, 1);
-    Notify(kNotifyUi, 0);
+    PushAll(kNotifyUi, 1, false);
+    PushAll(kNotifyUi, 0, true);
 }
 
 }  // namespace xam
@@ -67,10 +75,13 @@ XAM_EXPORT(0x28B, XNotifyGetNext) {
     if (!l) return 0;
     std::lock_guard<std::mutex> lock(g_lock);
     auto it = l->queue.begin();
-    while (it != l->queue.end() && a[1] && it->first != a[1]) ++it;
-    if (it == l->queue.end()) return 0;
-    W32(a[2], it->first);
-    W32(a[3], it->second);
+    while (it != l->queue.end() && (it->held || (a[1] && it->id != a[1]))) ++it;
+    if (it == l->queue.end()) {
+        for (Note& n : l->queue) n.held = false;
+        return 0;
+    }
+    W32(a[2], it->id);
+    W32(a[3], it->param);
     l->queue.erase(it);
     if (l->queue.empty()) ResetEvent(*l);
     return 1;

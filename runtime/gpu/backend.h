@@ -61,6 +61,8 @@ public:
     virtual void Copy(const CopyArgs&) {}
     // front: the frame buffer's texture fetch constant, host order
     virtual void Present(const uint32_t front[6]) = 0;
+    // the title's gamma ramp for the frames presented from now: red, green, blue, 256 entries each, host order
+    virtual void SetGamma(const uint16_t* /*ramp*/) {}
     // occlusion: pixels passing between Begin and End, false while the GPU is not past them; the caller numbers them
     virtual void BeginQuery(uint32_t query) = 0;
     virtual void EndQuery(uint32_t query) = 0;

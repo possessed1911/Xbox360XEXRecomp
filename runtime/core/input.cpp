@@ -59,6 +59,40 @@ SDL_Gamepad* PadOn(int port) {
     return slot >= 0 ? g_pads[slot] : nullptr;
 }
 
+// the controller's report
+Pad Read(SDL_Gamepad* pad) {
+    Pad p;
+    p.connected = true;
+    constexpr std::pair<SDL_GamepadButton, uint16_t> kButtons[] = {
+        {SDL_GAMEPAD_BUTTON_DPAD_UP, kDpadUp},
+        {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDpadDown},
+        {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kDpadLeft},
+        {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kDpadRight},
+        {SDL_GAMEPAD_BUTTON_START, kStart},
+        {SDL_GAMEPAD_BUTTON_BACK, kBack},
+        {SDL_GAMEPAD_BUTTON_LEFT_STICK, kLeftThumb},
+        {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kRightThumb},
+        {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kLeftShoulder},
+        {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kRightShoulder},
+        {SDL_GAMEPAD_BUTTON_SOUTH, kA},
+        {SDL_GAMEPAD_BUTTON_EAST, kB},
+        {SDL_GAMEPAD_BUTTON_WEST, kX},
+        {SDL_GAMEPAD_BUTTON_NORTH, kY}};
+    for (auto [button, mask] : kButtons)
+        if (SDL_GetGamepadButton(pad, button)) p.buttons |= mask;
+    auto axis = [&](SDL_GamepadAxis a) { return int(SDL_GetGamepadAxis(pad, a)); };
+    // 0 to 32767 into 0 to 255
+    p.left_trigger = uint8_t(std::max(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), 0) >> 7);
+    p.right_trigger = uint8_t(std::max(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), 0) >> 7);
+    // SDL's sticks have y down
+    // not plain negation: -32768 has no positive
+    p.lx = int16_t(axis(SDL_GAMEPAD_AXIS_LEFTX));
+    p.ly = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_LEFTY));
+    p.rx = int16_t(axis(SDL_GAMEPAD_AXIS_RIGHTX));
+    p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
+    return p;
+}
+
 }  // namespace
 
 void Init() {
@@ -92,34 +126,7 @@ Pad Poll(int port) {
         std::lock_guard lock(g_lock);
         UpdatePads();
         if (SDL_Gamepad* pad = PadOn(port)) {
-            p.connected = true;
-            constexpr std::pair<SDL_GamepadButton, uint16_t> kButtons[] = {
-                {SDL_GAMEPAD_BUTTON_DPAD_UP, kDpadUp},
-                {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDpadDown},
-                {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kDpadLeft},
-                {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kDpadRight},
-                {SDL_GAMEPAD_BUTTON_START, kStart},
-                {SDL_GAMEPAD_BUTTON_BACK, kBack},
-                {SDL_GAMEPAD_BUTTON_LEFT_STICK, kLeftThumb},
-                {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kRightThumb},
-                {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kLeftShoulder},
-                {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kRightShoulder},
-                {SDL_GAMEPAD_BUTTON_SOUTH, kA},
-                {SDL_GAMEPAD_BUTTON_EAST, kB},
-                {SDL_GAMEPAD_BUTTON_WEST, kX},
-                {SDL_GAMEPAD_BUTTON_NORTH, kY}};
-            for (auto [button, mask] : kButtons)
-                if (SDL_GetGamepadButton(pad, button)) p.buttons |= mask;
-            auto axis = [&](SDL_GamepadAxis a) { return int(SDL_GetGamepadAxis(pad, a)); };
-            // 0 to 32767 into 0 to 255
-            p.left_trigger = uint8_t(std::max(axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER), 0) >> 7);
-            p.right_trigger = uint8_t(std::max(axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER), 0) >> 7);
-            // SDL's sticks have y down
-            // not plain negation: -32768 has no positive
-            p.lx = int16_t(axis(SDL_GAMEPAD_AXIS_LEFTX));
-            p.ly = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_LEFTY));
-            p.rx = int16_t(axis(SDL_GAMEPAD_AXIS_RIGHTX));
-            p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
+            p = Read(pad);
         }
     }
     // the keyboard and mouse stand in for a controller on their port, so the title never sees it unplugged
@@ -140,6 +147,21 @@ uint16_t HeldOnAnyController() {
     for (SDL_Gamepad* pad : g_pads)
         for (auto [button, mask] : kFaceButtons)
             if (pad && SDL_GetGamepadButton(pad, button)) held |= mask;
+    return held;
+}
+
+Pad HeldOnAnyControllerPad() {
+    std::lock_guard lock(g_lock);
+    UpdatePads();
+    Pad held;
+    for (SDL_Gamepad* pad : g_pads) {
+        if (!pad) continue;
+        Pad p = Read(pad);
+        held.connected = true;
+        held.buttons |= p.buttons;
+        held.left_trigger = std::max(held.left_trigger, p.left_trigger);
+        held.right_trigger = std::max(held.right_trigger, p.right_trigger);
+    }
     return held;
 }
 

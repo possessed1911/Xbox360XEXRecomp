@@ -27,6 +27,7 @@ namespace kernel {
 namespace {
 
 xex::Image g_image;
+bool g_updated = false;
 
 // an import variable holds the export's address: a kernel variable, or a host thunk that calls the function
 void BindImportVariables(const xex::Image& img) {
@@ -80,6 +81,8 @@ void MountUpdate(const xex::Package& update, const std::string& data_dir) {
 
 const xex::Image& LoadedImage() { return g_image; }
 
+bool TitleUpdated() { return g_updated; }
+
 bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, const std::string& xex_name,
           const std::string& game_dir, const std::string& data_dir) {
     if (!mem::Init()) return false;
@@ -110,6 +113,7 @@ bool Boot(const std::vector<uint8_t>& xex, const std::vector<uint8_t>& update, c
     BindImportVariables(img);
     MountDefaults(game_dir, data_dir);
     if (!update.empty()) MountUpdate(package, data_dir);
+    g_updated = !update.empty();
     xam::InstallContent(game_dir);
     SetTlsTemplate(img.tls.raw_data, img.tls.raw_size, img.tls.data_size);
 

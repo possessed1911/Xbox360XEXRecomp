@@ -99,8 +99,10 @@ constexpr uint32_t kPacketLoops = 0x08;
 constexpr uint32_t kPacketLoopStart = 0x0C;
 constexpr uint32_t kPacketLoopLength = 0x10;
 XDK_VALUE kPacketContext = XDK_XAudio_PacketContext;
-// the source part's 8 word packet: loop start and end in frames
+// the source part's 8 word packet: loop start and end, then where play starts and ends, in frames
 constexpr uint32_t kBufferLoopEnd = 0x10;
+constexpr uint32_t kBufferPlayBegin = 0x14;  // XACT seeks a stream here, the frames into its first buffer
+constexpr uint32_t kBufferPlayEnd = 0x18;    // 0 to the end
 constexpr uint32_t kBufferPacketContext = 0x1C;
 constexpr uint32_t kLoopForever = 0xFFFFFFFF;
 constexpr uint32_t kMaxLoops = 0xFF;
@@ -129,6 +131,8 @@ struct Packet {
     uint32_t loops = 0;
     uint32_t loop_start = 0;  // frames
     uint32_t loop_end = 0;
+    uint32_t play_begin = 0;  // frames
+    uint32_t play_end = 0;
     uint32_t context = 0;
 };
 
@@ -394,17 +398,18 @@ void DropPackets(Voice& v, uint32_t status, std::vector<Done>& done) {
     v.packets.clear();
 }
 
-// the voice's current packet starts over, or the next one; false once the queue is empty
+// the voice's current packet loops back, or the next one starts; false once the queue is empty
 bool NextPacket(Voice& v) {
     Packet& p = v.packets.front();
+    // a loop's XMA is decoded already, from the buffer's start
     if (p.loops) {
         if (p.loops != kLoopForever) p.loops--;
-        v.frame = v.type == kTypeXma ? 0 : p.loop_start;
-    } else {
-        if (v.done_callback) g_done.push_back({v.done_callback, v.done_context, p.context, kOk});
-        v.packets.pop_front();
-        v.frame = 0;
+        v.frame = p.loop_start;
+        return true;
     }
+    if (v.done_callback) g_done.push_back({v.done_callback, v.done_context, p.context, kOk});
+    v.packets.pop_front();
+    v.frame = v.packets.empty() ? 0 : v.packets.front().play_begin;
     v.xma_packet = 0;
     v.pcm.clear();
     return !v.packets.empty();
@@ -423,6 +428,7 @@ float SourceSample(Voice& v, uint32_t f, uint32_t c) {
 bool XmaReady(Voice& v, uint32_t f) {
     const Packet& p = v.packets.front();
     uint32_t packets = p.bytes / kXmaPacketBytes;
+    if (p.play_end && f >= p.play_end) return false;
     while (v.pcm.size() / v.channels <= f) {
         if (v.xma_packet >= packets || !v.xma_budget) return false;
         v.xma_budget--;
@@ -431,15 +437,15 @@ bool XmaReady(Voice& v, uint32_t f) {
     return true;
 }
 
-// the frames the current packet plays to
+// the frames the current packet plays to; XMA's own end is where its decoding runs out
 uint32_t PacketEnd(Voice& v) {
     const Packet& p = v.packets.front();
-    if (v.type == kTypeXma) return ~0u;
-    uint32_t end = p.bytes / BlockAlign(v);
+    uint32_t end = v.type == kTypeXma ? ~0u : p.bytes / BlockAlign(v);
+    if (p.play_end) end = std::min(end, p.play_end);
     return p.loops && p.loop_end ? std::min(p.loop_end, end) : end;
 }
 
-bool FrameReady(Voice& v, uint32_t f) { return v.type == kTypeXma ? XmaReady(v, f) : f < PacketEnd(v); }
+bool FrameReady(Voice& v, uint32_t f) { return f < PacketEnd(v) && (v.type != kTypeXma || XmaReady(v, f)); }
 
 // decoding stops for the frame and picks up on the next, so the engine never waits on it
 void ReportXmaStall(const Voice& v) {
@@ -459,7 +465,7 @@ void RenderSource(Voice& v, float* out) {
     while (s < kFrame && !v.packets.empty()) {
         uint32_t f = uint32_t(v.frame);
         if (!FrameReady(v, f)) {
-            if (v.type == kTypeXma && !v.xma_budget) {
+            if (v.type == kTypeXma && !v.xma_budget && f < PacketEnd(v)) {
                 ReportXmaStall(v);
                 break;
             }
@@ -928,8 +934,11 @@ void SubmitBufferMethod(PPCContext& ctx, uint8_t*) {
         if (k.loops > kMaxLoops) k.loops = kLoopForever;
         k.loop_start = R32(p + kPacketLoopStart);
         k.loop_end = R32(p + kBufferLoopEnd);
+        k.play_begin = R32(p + kBufferPlayBegin);
+        k.play_end = R32(p + kBufferPlayEnd);
         k.context = R32(p + kBufferPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
+        if (v.packets.empty()) v.frame = k.play_begin;
         v.packets.push_back(k);
         v.ending = (flags & kSubmitLast) != 0;
         return kOk;
@@ -1357,10 +1366,12 @@ HLE_FUNC(XAudioSourceVoice_SubmitPacket) {
         k.bytes = R32(p + kPacketBytes);
         k.loops = R32(p + kPacketLoops);
         if (k.loops > kMaxLoops) k.loops = kLoopForever;
-        uint32_t align = v.type == kTypeXma ? 1 : BlockAlign(v);
-        k.loop_start = R32(p + kPacketLoopStart) / align;
-        uint32_t length = R32(p + kPacketLoopLength) / align;
-        k.loop_end = length ? k.loop_start + length : 0;
+        // XMA loops its whole buffer here, this call's region units for it untraced
+        if (v.type != kTypeXma) {
+            k.loop_start = R32(p + kPacketLoopStart) / BlockAlign(v);
+            uint32_t length = R32(p + kPacketLoopLength) / BlockAlign(v);
+            k.loop_end = length ? k.loop_start + length : 0;
+        }
         if (kPacketContext != xdk::kUnknown) k.context = R32(p + kPacketContext);
         if (!k.buffer || !k.bytes) return kInvalidArg;
         v.packets.push_back(k);

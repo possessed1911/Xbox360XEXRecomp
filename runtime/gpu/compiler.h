@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -27,6 +28,15 @@ bool FindDxil(const HlslKey& k, std::vector<uint8_t>& code, ShaderTarget target 
 
 // runs job on a shader build thread; first puts it ahead of the jobs waiting
 void Post(std::function<void()> job, bool first = false);
+
+// when a draw last asked for a shader still building
+using Wanted = std::atomic<uint64_t>;
+void Want(Wanted& wanted);
+// a shader build, taken before plain jobs and before shaders drawn less recently; later ones wait for the rest
+void PostShader(std::function<void()> job, const Wanted& wanted, bool later);
+// while the title waits on its builds, as a loading screen held for them: the cores the title can spare build, at
+// normal priority, as far as free memory allows, until ms from now
+void BoostBuilds(uint32_t ms);
 
 // fast 64 bit hash for the caches
 uint64_t Hash64(const void* data, size_t n, uint64_t seed = 0);

@@ -170,6 +170,10 @@ KERNEL_EXPORT(0x28, HalReturnToFirmware) {
 // the title's own notification list runs at its exit, which the host does not reach
 KERNEL_EXPORT(0x15, ExRegisterTitleTerminateNotification) { return 0; }
 
+// user settings category; titles that link XGetLanguage statically read the language here
+constexpr uint16_t kUserCategory = 3;
+constexpr uint16_t kUserLanguage = 9;
+
 // settings: returns known Xbox 360 console defaults (widescreen, language, AV region), falling back to zero
 KERNEL_EXPORT(0x10, ExGetXConfigSetting) {
     uint16_t category = uint16_t(a[0]);
@@ -182,7 +186,7 @@ KERNEL_EXPORT(0x10, ExGetXConfigSetting) {
         req = 4;
         val = 0x00001000u;  // AV_REGION: USA/Canada
         known = true;
-    } else if (category == 0x0003) {
+    } else if (category == kUserCategory) {
         switch (setting) {
             case 0x0001:
             case 0x0002:
@@ -195,7 +199,7 @@ KERNEL_EXPORT(0x10, ExGetXConfigSetting) {
                 val = 0u;
                 known = true;
                 break;
-            case 0x0009:
+            case kUserLanguage:
                 req = 4;
                 val = app::BootLanguage();
                 known = true;

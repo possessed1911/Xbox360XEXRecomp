@@ -47,6 +47,7 @@ struct Variant {
     std::vector<uint8_t> dxil;
     uint64_t key = 0;  // of the DXIL, so a cached pipeline of other DXIL never matches
     std::atomic<bool> building{false};  // compiling on a build thread; dxil and key are read once it is done
+    Wanted wanted{0};  // when a draw last asked for it while building
     const Shader* source = nullptr;
     ShaderOptions opt;
 };
@@ -231,6 +232,14 @@ D3D12_TEXTURE_ADDRESS_MODE AddressMode(uint32_t clamp) {
 struct Shown {
     ID3D12Resource* res;
     D3D12_RESOURCE_STATES* state;
+    float shift = 0;  // DrawConstants::resolve_shift of a resolve, else 0
+};
+
+// a stage's textures that are resolves and their shift (DrawConstants::resolved_ps)
+struct ResolveShift {
+    uint32_t slots = 0;
+    uint32_t point = 0;  // of slots, those point filtered (DrawConstants::point_ps)
+    float shift = 0;
 };
 
 // what a texture fetch constant points at, uploaded once per change of its guest bytes
@@ -909,6 +918,7 @@ private:
     Frame& CurrentFrame() { return frames_[frame_ % kFrames]; }
     void Begin();
     void Submit(bool wait);
+    void Kick();
     void WaitFence(uint64_t value);
     uint64_t RingRoom(uint64_t size, uint64_t align);
     Alloc Upload(uint64_t size, uint64_t align);
@@ -1166,6 +1176,7 @@ private:
     PreparedEntry* FindPrepared(const PreparedKey& k, bool& added);
     void ClearPrepared();
     std::ofstream pipeline_cache_;  // each pipeline appended as it is made
+    std::mutex pipeline_cache_lock_;  // build threads store pipelines too
     // async shaders: pipelines on the build threads and those they made
     std::unordered_set<uint64_t> building_;
     std::vector<BuiltPipeline> built_;
@@ -1190,6 +1201,7 @@ private:
             uint32_t fetch[kPsTextures][6] = {};
             uint32_t table = 0;
             uint32_t samplers[kPsTextures] = {};
+            ResolveShift resolves;
         } stages[2];
     };
     // a stage's texture tables made since Unbind, by shader and fetch constants; the upload chunk stays the same
@@ -1200,6 +1212,7 @@ private:
         uint32_t table;
         uint32_t samplers[kPsTextures];
         Shown shown[kPsTextures];
+        ResolveShift resolves;
     };
     // true where now differs from what the last draw set, which keeps it
     template <class T>
@@ -1244,6 +1257,7 @@ private:
             Variant* variant = nullptr;
         } variants[2];
         uint32_t draw_samplers[2][kPsTextures] = {};  // BindViews' sampler slots, vertex then pixel
+        ResolveShift draw_resolves[2];  // BindViews' resolves, vertex then pixel
         // per draw scratch, kept to save allocations
         std::vector<uint32_t> index_src;
         std::vector<uint32_t> index_out;
@@ -1312,7 +1326,16 @@ private:
 
 };
 
+// the renderer the build threads make pipelines with, held shared while one does
+std::shared_mutex g_d3d12_lock;
+D3D12Backend* g_d3d12 = nullptr;
+
 D3D12Backend::~D3D12Backend() {
+    {
+        // a build job using this renderer finishes first
+        std::unique_lock lock(g_d3d12_lock);
+        if (g_d3d12 == this) g_d3d12 = nullptr;
+    }
     if (started_) {
         Submit(true);
         ImGui_ImplDX12_Shutdown();
@@ -1348,6 +1371,8 @@ bool D3D12Backend::Init(uint32_t width, uint32_t height) {
     Begin();
     LOGR("D3D12: %ux%u title, %ux%u window, render scale %.3f", width, height, swap_w_, swap_h_, scale_);
     started_ = true;
+    std::unique_lock lock(g_d3d12_lock);
+    g_d3d12 = this;
     return true;
 }
 
@@ -1726,6 +1751,7 @@ void D3D12Backend::StorePipeline(const PipelineKey& k, D3D12_SHADER_BYTECODE vs,
                                  ID3D12PipelineState* pso) {
     ComPtr<ID3DBlob> blob;
     if (!pipeline_cache_.is_open() || FAILED(pso->GetCachedBlob(&blob))) return;
+    std::lock_guard lock(pipeline_cache_lock_);
     PipelineRecord r{k, uint32_t(vs.BytecodeLength), uint32_t(ps.BytecodeLength), uint32_t(blob->GetBufferSize())};
     pipeline_cache_.write(reinterpret_cast<const char*>(&r), sizeof(r));
     pipeline_cache_.write(static_cast<const char*>(vs.pShaderBytecode), std::streamsize(vs.BytecodeLength));
@@ -1764,6 +1790,18 @@ void D3D12Backend::Submit(bool wait) {
     Recycle(f.texels);
     L().cl->Reset(f.alloc.Get(), nullptr);
     Begin();
+}
+
+// what the render thread recorded so far goes to the GPU, recording goes on in the same frame
+void D3D12Backend::Kick() {
+    L().cl->Close();
+    ID3D12CommandList* lists[] = {L().cl.Get()};
+    latency::Executed();
+    queue_->ExecuteCommandLists(1, lists);
+    queue_->Signal(fence_.Get(), ++fence_value_);
+    CurrentFrame().fence = fence_value_;
+    L().cl->Reset(CurrentFrame().alloc.Get(), nullptr);
+    Rebind();
 }
 
 void D3D12Backend::WaitFence(uint64_t value) {
@@ -2102,6 +2140,7 @@ Variant* D3D12Backend::EnsureVariant(Shader* s, const ShaderOptions& opt) {
         last.opt = opt;
     }
     if (last.variant->building.load(std::memory_order_acquire)) {
+        Want(last.variant->wanted);
         return nullptr;
     }
     return last.variant->dxil.empty() ? nullptr : last.variant;
@@ -2128,7 +2167,9 @@ Variant* D3D12Backend::FindVariant(Shader* s, const ShaderOptions& opt) {
         v->key = Hash64(v->dxil.data(), v->dxil.size());
     } else if (Async()) {
         v->building = true;
-        Post([variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); });
+        Want(v->wanted);
+        auto build = [variant = v.get(), hlsl = std::move(hlsl), profile] { BuildVariant(*variant, hlsl, profile); };
+        PostShader(std::move(build), v->wanted, false);
     } else {
         BuildVariant(*v, hlsl, profile);
     }
@@ -2241,12 +2282,16 @@ ID3D12PipelineState* D3D12Backend::FindPipeline(const PipelineKey& k, const Vari
     if (Async()) {
         if (!building_.insert(key).second) return nullptr;
         g_perf.pipelines++;
+        // ahead of the queued shaders: its own are built and its draws wait on it alone
         Post([this, b]() mutable {
+            std::shared_lock lock(g_d3d12_lock);
+            if (g_d3d12 != this) return;
             b.pso = MakePipeline(b);
-            std::lock_guard lock(built_lock_);
+            if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
+            std::lock_guard built(built_lock_);
             built_.push_back(std::move(b));
             built_ready_.store(true, std::memory_order_release);
-        });
+        }, true);
         return nullptr;
     }
     g_perf.pipelines++;
@@ -2269,14 +2314,13 @@ ComPtr<ID3D12PipelineState> D3D12Backend::MakePipeline(const BuiltPipeline& b) c
     return pso;
 }
 
-// what the build threads made, kept and written to the cache on the render thread
+// what the build threads made and wrote to the cache, kept on the render thread
 void D3D12Backend::TakeBuilt() {
     std::lock_guard lock(built_lock_);
     built_ready_ = false;
     for (BuiltPipeline& b : built_) {
         uint64_t key = Hash64(&b.key, sizeof(b.key));
         building_.erase(key);
-        if (b.pso) StorePipeline(b.key, b.vs, b.ps, b.pso.Get());
         pipelines_[key] = std::move(b.pso);
     }
     built_.clear();
@@ -2763,7 +2807,9 @@ Shown D3D12Backend::FillTextureView(const TextureBinding& b, const uint32_t fetc
             v.Texture2D.MipLevels = 1;
         }
         dev_->CreateShaderResourceView(r.res.Get(), &v, at);
-        return {r.res.Get(), &r.state};
+        // host texel i holds title position i / s, the console's texel i title position i
+        float shift = r.faces > 1 ? 0 : (r.scale - 1) / 2;
+        return {r.res.Get(), &r.state, shift};
     }
     Texture* tex = FrameTexture(fetch, t);
     if (tex && tex->swap) tex = tex->swap;
@@ -2917,6 +2963,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     bool same = cache_tables && kept.info == &info && kept.aniso == t.aniso;
     if (same && std::memcmp(kept.fetch, t.fetch, fetch_bytes) == 0) {
         std::copy_n(kept.samplers, used, samplers);
+        L().draw_resolves[side] = kept.resolves;
         return kept.table;
     }
     // or the tables an earlier draw made for them
@@ -2931,6 +2978,7 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
         }
         t.table = found->second.table;
         std::copy_n(found->second.samplers, used, t.samplers);
+        t.resolves = found->second.resolves;
     } else {
         made = true;
         t.table = AllocViews(first + slots);
@@ -2939,6 +2987,13 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
             t.shown[i] = FillTextureView(b, t.fetch[i], ViewCpu(t.table + first + i), stage, i);
             D3D12_SAMPLER_DESC d = SamplerDesc(b, t.fetch[i]);
             t.samplers[i] = SamplerRun(&d, 1);
+            if (t.shown[i].shift > 0) {
+                bool point = D3D12_DECODE_MIN_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT &&
+                             D3D12_DECODE_MAG_FILTER(d.Filter) == D3D12_FILTER_TYPE_POINT;
+                t.resolves.slots |= 1u << i;
+                if (point) t.resolves.point |= 1u << i;
+                t.resolves.shift = t.shown[i].shift;
+            }
         }
         NullViews(t.table + first + used, slots - used);
         if (cache_tables) L().tables[side][key] = t;
@@ -2948,6 +3003,8 @@ uint32_t D3D12Backend::BindTextures(const State& s, const ShaderInfo& info, Shad
     std::memcpy(kept.fetch, t.fetch, fetch_bytes);
     kept.table = t.table;
     std::copy_n(t.samplers, used, kept.samplers);
+    kept.resolves = t.resolves;
+    L().draw_resolves[side] = t.resolves;
     std::copy_n(t.samplers, used, samplers);
     return t.table;
 }
@@ -3042,7 +3099,8 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         yo += float(SignedBits(wo, 16, 15));
     }
     // Direct3D 9 pixel centres sit on whole coordinates: positions move half a host pixel, so an edge through a title
-    // pixel centre covers that whole title pixel, and pixel shaders read their inputs the rest of the way back
+    // pixel centre covers that whole title pixel. Inputs are read where the pixel covers; resolves sampled back by
+    // resolve_shift then read as the console's textures do, so copies stay pixel exact at any scale
     bool whole_centres = !Bits(s.Reg(kPaSuVtxCntl), 0, 1);
     bool screen_space = !Bits(vte, 0, 1);
     if (whole_centres) {
@@ -3051,7 +3109,6 @@ void D3D12Backend::FillDrawConstants(const State& s, const Bound& b, DrawConstan
         yo += half;
     }
     c = {};
-    if (whole_centres && !screen_space) c.input_shift = (b.scale - 1) / 2;
     c.ndc_scale[0] = xs * 2 / w;
     c.ndc_scale[1] = -ys * 2 / h;
     c.ndc_scale[2] = zs;
@@ -3720,6 +3777,9 @@ void D3D12Backend::Draw(const State& s, const DrawArgs& a) {
     c.base_vertex = a.base_vertex;
     std::copy(std::begin(L().draw_samplers[0]), std::end(L().draw_samplers[0]), c.vs_samplers);
     std::copy(std::begin(L().draw_samplers[1]), std::end(L().draw_samplers[1]), c.ps_samplers);
+    c.resolved_ps = L().draw_resolves[1].slots;
+    c.resolve_shift = L().draw_resolves[1].shift;
+    c.point_ps = L().draw_resolves[1].point;
     // the source factor of colour 0, 1 without blending
     uint32_t b0 = k.blend[0];
     uint32_t src_blend = (b0 & 0x1FFF1FFF) != 0x00010001 ? Bits(b0, 0, 5) : 1;
@@ -5102,10 +5162,10 @@ bool D3D12Backend::QueryResult(uint32_t q, uint32_t& samples) {
     q %= kQueryCount;
     const Query& query = queries_[q];
     if (query.open || !query.fence) return false;
-    // the title waits on a result of the frame still being recorded: hand that much to the GPU
+    // a result of the frame still being recorded: the GPU gets that much, the title polls again as on the console
     if (query.fence > fence_value_) {
         g_perf.query_stalls++;
-        Submit(true);
+        Kick();
     }
     if (fence_->GetCompletedValue() < query.fence) return false;
     D3D12_RANGE range{q * 8ull, q * 8ull + 8};

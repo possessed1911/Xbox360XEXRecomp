@@ -86,13 +86,13 @@ KERNEL_EXPORT(0x1BA, VdGetCurrentDisplayInformation) {
     return 0;
 }
 
-// (type, power): a power curve of 2.2
+// (type, power): an HD set's BT.709 curve, the power unused with it
 KERNEL_EXPORT(0x1B9, VdGetCurrentDisplayGamma) {
-    constexpr uint32_t kPowerCurve = 3;
-    float power = 2.2f;
+    constexpr uint32_t kBt709 = 2;
+    float power = 1 / 0.45f;
     uint32_t bits;
     std::memcpy(&bits, &power, 4);
-    W32(a[0], kPowerCurve);
+    W32(a[0], kBt709);
     W32(a[1], bits);
     return 0;
 }

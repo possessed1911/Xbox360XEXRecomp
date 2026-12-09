@@ -227,6 +227,7 @@ public:
         auto it = used_.find(a);
         if (it == used_.end()) return false;
         uint32_t size = it->second;
+        used_bytes_ -= size;
         used_.erase(it);
         if (size_out) *size_out = size;
         Release(a, size);
@@ -248,18 +249,19 @@ public:
         }
     }
 
-    void Forget(uint32_t a) { used_.erase(a); }
+    void Forget(uint32_t a) {
+        auto it = used_.find(a);
+        if (it == used_.end()) return;
+        used_bytes_ -= it->second;
+        used_.erase(it);
+    }
 
     uint32_t SizeOf(uint32_t a) const {
         auto it = used_.find(a);
         return it == used_.end() ? 0 : it->second;
     }
 
-    uint64_t Used() const {
-        uint64_t n = 0;
-        for (auto& u : used_) n += u.second;
-        return n;
-    }
+    uint64_t Used() const { return used_bytes_; }
 
 private:
     uint32_t AllocTop(uint32_t size, uint32_t align, uint32_t lo, uint32_t hi) {
@@ -278,10 +280,12 @@ private:
     void Take(uint32_t a, uint32_t size) {
         Remove(a, size);
         used_[a] = size;
+        used_bytes_ += size;
     }
 
     std::map<uint32_t, uint32_t> free_;
     std::map<uint32_t, uint32_t> used_;
+    uint64_t used_bytes_ = 0;  // used_'s sizes summed
 };
 
 static Ranges g_physical;  // physical addresses
@@ -298,6 +302,17 @@ struct Reservation {
     std::vector<uint8_t> commit;  // per page
 };
 static std::map<uint32_t, Reservation> g_reserved;
+static uint64_t g_committed_pages = 0;  // set commit flags over every reservation
+
+// r's commit flags for the pages from first to end set to on, with g_committed_pages in step
+static void MarkCommitted(Reservation& r, uint32_t start, uint32_t first, uint32_t end, uint8_t on) {
+    for (uint32_t p = first; p < end; p += kPage) {
+        uint8_t& c = r.commit[(p - start) / kPage];
+        g_committed_pages += on;
+        g_committed_pages -= c;
+        c = on;
+    }
+}
 
 static void EnsureRanges() {
     if (g_ranges_ready) return;
@@ -321,7 +336,9 @@ void ReserveImage(uint32_t base, uint32_t size) {
     EnsureRanges();
     uint32_t b = base & ~(kLargePage - 1);
     uint32_t e = (base + size + kLargePage - 1) & ~(kLargePage - 1);
-    g_reserved[b] = Reservation{e - b, 4, std::vector<uint8_t>((e - b) / kPage, 1)};  // 4 is PAGE_READWRITE
+    // 4 is PAGE_READWRITE
+    Reservation& r = g_reserved[b] = Reservation{e - b, 4, std::vector<uint8_t>((e - b) / kPage, 0)};
+    MarkCommitted(r, b, b, e, 1);
     Commit(b, e - b);
 }
 
@@ -364,7 +381,7 @@ static uint32_t CommitVirtual(uint32_t& base, uint32_t& size) {
     uint32_t end = (base + size + page - 1) & ~(page - 1);
     if (end > start + r->size) return kStatusConflictingAddresses;
     if (!Commit(first, end - first)) return kStatusNoMemory;
-    for (uint32_t p = first; p < end; p += kPage) r->commit[(p - start) / kPage] = 1;
+    MarkCommitted(*r, start, first, end, 1);
     base = first;
     size = end - first;
     return 0;
@@ -391,6 +408,7 @@ uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
     if (type & kMemRelease) {
         uint32_t sz = r->size;
         Decommit(start, sz);
+        MarkCommitted(*r, start, start, start + sz, 0);
         g_reserved.erase(start);
         SpaceOf(start).Release(start, sz);
         base = start;
@@ -402,7 +420,7 @@ uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
     uint32_t end = start + r->size;
     if (size) end = (base + size + page - 1) & ~(page - 1);
     Decommit(first, end - first);
-    for (uint32_t p = first; p < end; p += kPage) r->commit[(p - start) / kPage] = 0;
+    MarkCommitted(*r, start, first, end, 0);
     base = first;
     size = end - first;
     return 0;
@@ -645,9 +663,7 @@ Stats Query() {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     Stats s{};
     s.total_pages = kPhysicalSize / kPage;
-    uint64_t committed = 0;
-    for (auto& [a, r] : g_reserved)
-        for (uint8_t c : r.commit) committed += c;
+    uint64_t committed = g_committed_pages;
     s.virtual_committed = uint32_t(committed);
     s.physical_used = uint32_t(g_physical.Used() / kPage);
     s.system_used = uint32_t(g_system.Used() / kPage);

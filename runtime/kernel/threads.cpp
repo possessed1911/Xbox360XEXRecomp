@@ -139,7 +139,8 @@ void Spawn(std::function<void()> fn) {
 }
 
 #ifdef _WIN32
-// guest processor p runs on host physical core p, so busy guest threads never share a core
+// guest processor p runs on host physical core p, past core 0 when there are cores to spare: busy guest threads never
+// share a core, and the one Windows sends most interrupts to is left to host threads
 constexpr size_t kGuestProcessors = 6;
 
 // each physical core's logical processors, in processor group 0
@@ -164,10 +165,14 @@ const std::vector<KAFFINITY>& HostCores() {
     return cores;
 }
 
+// the first core guest processor 0 runs on
+size_t FirstGuestCore(size_t cores) { return cores > kGuestProcessors ? 1 : 0; }
+
 void PlaceOnCore(const Thread& t) {
     const std::vector<KAFFINITY>& cores = HostCores();
     if (cores.empty()) return;
-    ::SetThreadAffinityMask(static_cast<HANDLE>(t.host), cores[t.processor % cores.size()]);
+    size_t core = (FirstGuestCore(cores.size()) + t.processor) % cores.size();
+    ::SetThreadAffinityMask(static_cast<HANDLE>(t.host), cores[core]);
 }
 #endif
 
@@ -312,7 +317,10 @@ void UseHostCores() {
 #ifdef _WIN32
     const std::vector<KAFFINITY>& cores = HostCores();
     KAFFINITY rest = 0;
-    for (size_t c = kGuestProcessors; c < cores.size(); c++) rest |= cores[c];
+    size_t first = FirstGuestCore(cores.size());
+    for (size_t c = 0; c < cores.size(); c++) {
+        if (c < first || c >= first + kGuestProcessors) rest |= cores[c];
+    }
     if (rest) ::SetThreadAffinityMask(::GetCurrentThread(), rest);
 #endif
 }

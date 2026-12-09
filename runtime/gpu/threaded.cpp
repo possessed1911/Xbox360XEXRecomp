@@ -57,7 +57,7 @@ constexpr uint32_t kBankTotal = kBankAt[kFetch] + kFetchBytes;
 constexpr uint32_t kBlock = 32;
 static_assert(kBankTotal <= UINT16_MAX && kBoolBytes % kBlock == 0 && kRegBytes == 128 * kBlock);
 static_assert(kConstBytes == 256 * kBlock && kFetchBytes <= 64 * kBlock);
-static_assert(std::is_trivially_copyable_v<State> && offsetof(State, regs) == 0);
+static_assert(std::is_trivially_copyable_v<State>);
 
 constexpr uint64_t kNoConstants[4] = {};  // clears and resolves read none
 constexpr uint64_t kNoFetches[1] = {};
@@ -98,7 +98,7 @@ struct RawBytes {
 struct Command {
     Op op = Op::Draw;
     uint64_t seq = 0;
-    State state;                  // all but regs and the banks
+    StateRest state;              // all but regs and the banks
     uint32_t banks = 0;           // bit per bank the state has
     std::vector<Change> changes;  // the banks' blocks that differ from the command before
     DrawArgs draw;
@@ -120,13 +120,6 @@ struct Command {
     std::function<void(Backend&, uint64_t)> job;
 };
 
-// State's fields after regs
-void CopyRest(const State& from, State& to) {
-    constexpr size_t kAt = sizeof(State::regs);
-    const uint8_t* rest = reinterpret_cast<const uint8_t*>(&from) + kAt;
-    std::memcpy(reinterpret_cast<uint8_t*>(&to) + kAt, rest, sizeof(State) - kAt);
-}
-
 const uint8_t* Bank(const State& s, uint32_t b) {
     const uint8_t* regs = reinterpret_cast<const uint8_t*>(s.regs);
     const uint8_t* from[kBankCount] = {regs, s.consts, s.bools, s.loops, s.fetch};
@@ -140,7 +133,7 @@ public:
     // and fetch constants only the blocks in consts (a bit each, vertex then pixel) and fetches, as the renderer reads
     // only what the shaders read
     void Record(const State& s, Command& c, const uint64_t (&consts)[4], const uint64_t (&fetches)[1]) {
-        CopyRest(s, c.state);
+        c.state = s;
         c.banks |= 1u << kRegs;
         // recorded last, s left its unchanged blocks as they are here
         const uint64_t(&regs)[2] = &s == last_ ? s.changed_regs : s.kept_regs;
@@ -170,7 +163,7 @@ public:
             std::memcpy(bytes_ + ch.at, ch.bytes, kBlock);
             if (ch.at < sizeof(s.regs)) std::memcpy(regs + ch.at, ch.bytes, kBlock);
         }
-        CopyRest(c.state, s);
+        static_cast<StateRest&>(s) = c.state;
         const uint8_t** to[kBankCount] = {nullptr, &s.consts, &s.bools, &s.loops, &s.fetch};
         for (uint32_t b = kConsts; b < kBankCount; b++) {
             bool carried = c.banks >> b & 1;
@@ -433,6 +426,11 @@ public:
             Swap();
         }
     }
+    void SetGamma(const uint16_t* ramp) override {
+        constexpr size_t kEntries = 3 * 256;
+        ramp_.assign(ramp, ramp + kEntries);
+        Run([ramp = ramp_](Backend& b, uint64_t) { b.SetGamma(ramp.data()); });
+    }
     void BeginQuery(uint32_t query) override {
         {
             std::lock_guard lock(queue_lock_);
@@ -454,20 +452,27 @@ public:
         ended_[query % kQuerySlots] = seq;
         open_[query % kQuerySlots] = false;
     }
-    // pending until the render thread answered a poll of the ended query, which the title queues and never waits on
+    // pending until the render thread answered a poll of the ended query, which the title queues and never waits on;
+    // a title polling again without drawing still gets its end and poll run
     bool QueryResult(uint32_t query, uint32_t& samples) override {
         uint32_t slot = query % kQuerySlots;
         uint64_t ended;
+        bool queued;
         {
             std::lock_guard lock(queue_lock_);
             ended = ended_[slot];
-            if (ended > ran_) return false;
-            if (answered_[slot] == ended) {
-                samples = answers_[slot];
-                return true;
+            queued = ended > ran_ || polled_[slot] == ended;
+            if (!queued) {
+                if (answered_[slot] == ended) {
+                    samples = answers_[slot];
+                    return true;
+                }
+                polled_[slot] = ended;
             }
-            if (polled_[slot] == ended) return false;
-            polled_[slot] = ended;
+        }
+        if (queued) {
+            Flush();
+            return false;
         }
         std::unique_ptr<Command> c = New(Op::Poll);
         c->query = query;
@@ -542,6 +547,7 @@ private:
         renderer_ = r;
         LOGR("Renderer: %s", app::RendererName(r));
         ForEachShader([&](Shader& s, const std::string& hlsl) { inner_->Adopt(s, hlsl); });
+        if (!ramp_.empty()) inner_->SetGamma(ramp_.data());
         std::lock_guard lock(queue_lock_);
         for (uint32_t slot = 0; slot < kQuerySlots; slot++)
             if (open_[slot]) inner_->BeginQuery(queries_[slot]);
@@ -629,6 +635,11 @@ private:
             c = std::move(spare_.back());
             spare_.pop_back();
         }
+        // the next one, which the render thread read last, is in this core's cache by the next draw
+        if (!spare_.empty()) {
+            const char* next = reinterpret_cast<const char*>(spare_.back().get());
+            for (size_t at = 0; at < sizeof(Command); at += 64) __builtin_prefetch(next + at, 1);
+        }
         if (!c) c = std::make_unique<Command>();
         c->op = op;
         c->banks = 0;
@@ -637,9 +648,10 @@ private:
     }
 
     // a lock and a wake per draw cost the title more than the render thread waits for a batch; whatever the title
-    // may wait on next (present, resolve, copy, query) goes at once
+    // may wait on next (present, resolve, copy, job) goes at once, a query's result only when polled again
     uint64_t Push(std::unique_ptr<Command> c) {
-        bool now = c->op != Op::Draw && c->op != Op::Clear && c->op != Op::Signal;
+        constexpr Op kBatched[] = {Op::Draw, Op::Clear, Op::Signal, Op::BeginQuery, Op::EndQuery, Op::Poll};
+        bool now = std::find(std::begin(kBatched), std::end(kBatched), c->op) == std::end(kBatched);
         uint64_t seq = c->seq = ++recorded_;
         pending_.push_back(std::move(c));
         if (now || pending_.size() >= kWakeBatch) Flush();
@@ -842,6 +854,7 @@ private:
     app::Renderer renderer_;  // inner_'s
     uint32_t width_ = 0;      // the title's back buffer, for a renderer started later
     uint32_t height_ = 0;
+    std::vector<uint16_t> ramp_;  // the title's gamma ramp, given again to each renderer started
     Banks recorded_banks_;  // as the title last recorded them
     Banks ran_banks_;       // as the render thread last ran them, for state_
     State state_;           // the command running

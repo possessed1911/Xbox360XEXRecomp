@@ -52,7 +52,7 @@ struct Enumerator : kernel::Object {
 };
 uint32_t NewEnumerator(std::shared_ptr<Enumerator> e);
 
-// XN_SYS_UI shown and gone, as a system UI that closes at once
+// XN_SYS_UI shown, then gone once the title polled past it
 void ShowUi();
 void Notify(uint32_t id, uint32_t param);
 
@@ -69,6 +69,12 @@ void InstallContent(const std::string& dir);
 // those of its new packages whose file name starts with prefix kept in another; both are listed and opened;
 // set again, that prefix moves to the new host
 void SplitContent(uint32_t type, const std::string& prefix, const std::string& host);
+
+// the music player app's messages (XMP), false for any other message
+constexpr uint32_t kAppMusicPlayer = 0xFA;
+bool MusicMessage(uint32_t message, uint32_t block, uint32_t& result);
+// the player's playlists for the music player's enumerator, as many a call as count
+void ListUserPlaylists(Enumerator& e, uint32_t count);
 
 // the stats messages of XMsgStartIORequest, false for any other message
 bool StatsMessage(uint32_t message, uint32_t args, uint32_t& result);

@@ -19,6 +19,8 @@ Device_Writeback = 0x2A10
 Device_Fence = 0x2A1C
 Device_GpuFlags = 0x2A39
 Device_GpuFlagCpuFences = 2
+# the kick in MakeSpace writes the next fence (821F4540 to 821F3EE8, outside tiling and recording)
+Device_KickFences = 1
 Device_VertexDeclaration = 0x2D10
 Device_IndexBuffer = 0x2F84
 Device_RenderTargets = 0x2F88

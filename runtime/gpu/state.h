@@ -45,8 +45,8 @@ struct Rect {
     int32_t x1, y1, x2, y2;
 };
 
-struct State {
-    uint32_t regs[kRegCount] = {};  // host order, from kRegFirst
+// a draw's state but its registers, which travel apart as the blocks that changed
+struct StateRest {
     uint64_t kept_regs[2] = {~0ull, ~0ull};  // a bit per 8 regs the title's D3D keeps; the others stay 0
     uint64_t changed_regs[2] = {~0ull, ~0ull};  // the kept blocks read anew, the others as this State had them
     // guest memory, big endian: float constants (vertex 256 then pixel 256), bools 8 dwords, loops 32 dwords,
@@ -63,6 +63,10 @@ struct State {
     uint32_t tiled_height = 0;
     Rect predicated{};  // the tiles a predicated draw is for, empty for all of them
     float clip_planes[6][4] = {};  // SetClipPlane's, in clip space
+};
+
+struct State : StateRest {
+    uint32_t regs[kRegCount] = {};  // host order, from kRegFirst
 
     uint32_t Reg(uint32_t r) const { return regs[r - kRegFirst]; }
     float RegF(uint32_t r) const {

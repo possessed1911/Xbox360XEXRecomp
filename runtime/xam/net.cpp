@@ -76,6 +76,7 @@ std::vector<PendingRecv> g_pending;
 std::once_flag g_init;
 int g_instance = 0;
 uint32_t g_local = 0;  // network order, as every host address here
+std::array<uint8_t, 3> g_enet{};  // our ethernet address's last three bytes
 std::array<uint8_t, 8> g_kid{};
 std::unordered_map<uint32_t, std::array<uint8_t, kXnAddrSize>> g_peers;
 
@@ -156,6 +157,17 @@ uint32_t PrimaryAddress() {
     return addr;
 }
 
+// from the computer's name and instance: machines behind one VPN can share an address, never an ethernet address
+std::array<uint8_t, 3> MachineBytes() {
+    char name[MAX_COMPUTERNAME_LENGTH + 1] = {};
+    DWORD size = sizeof(name);
+    GetComputerNameA(name, &size);
+    uint32_t h = 2166136261u;  // FNV-1a
+    for (DWORD i = 0; i < size; i++) h = (h ^ uint8_t(name[i])) * 16777619u;
+    h = (h ^ uint32_t(g_instance)) * 16777619u;
+    return {uint8_t(h), uint8_t(h >> 8), uint8_t(h >> 16)};
+}
+
 void Pump();
 
 void Init() {
@@ -177,6 +189,7 @@ void Init() {
             }
             g_local = override_ip ? override_ip : PrimaryAddress();
         }
+        g_enet = MachineBytes();
         LOGR("net: %s address %s", g_instance ? "loopback instance" : "LAN", Ip(g_local).c_str());
         std::thread(Pump).detach();
     });
@@ -374,8 +387,8 @@ void Pump() {
 void OwnXnAddr(uint8_t* x) {
     std::memset(x, 0, kXnAddrSize);
     std::memcpy(x, &g_local, 4);
-    // Microsoft's OUI, then the address's last three bytes
-    const uint8_t mac[6] = {0x00, 0x50, 0xF2, uint8_t(g_local >> 8), uint8_t(g_local >> 16), uint8_t(g_local >> 24)};
+    // Microsoft's OUI, then this machine's bytes
+    const uint8_t mac[6] = {0x00, 0x50, 0xF2, g_enet[0], g_enet[1], g_enet[2]};
     std::memcpy(x + kXnAddrEnet, mac, 6);
 }
 
@@ -868,7 +881,9 @@ XAM_EXPORT(0x39, NetDll_XNetXnAddrToInAddr) {
     uint32_t ina;
     std::memcpy(&ina, HostPtr(a[1]), 4);
     if (!ina) return WSAEINVAL;
-    if (ina != g_local && Private(ina) && !g_instance) {
+    // our address with another ethernet address is a peer behind the same VPN address
+    bool own = ina == g_local && std::memcmp(HostPtr(a[1] + kXnAddrEnet + 3), g_enet.data(), 3) == 0;
+    if (!own && (ina == g_local || Private(ina)) && !g_instance) {
         uint32_t join = JoinAddress();
         uint32_t remote = g_remote;
         if (join && !Private(join))

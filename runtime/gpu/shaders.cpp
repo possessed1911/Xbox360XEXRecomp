@@ -288,11 +288,25 @@ cbuffer Draw : register(b2) {
     float g_vpos_scale;
     uint g_vtx_fmt;
 )";
+// a point sampled resolve of s host texels per title texel: the texel the console picks for this pixel's title pixel,
+// then the host texel in it this pixel sits at, so point filtered passes stay exact at any scale
+const char* kPointTexel = R"(float2 PointTexel(float2 uv, float2 size, float s) {
+    float2 at = floor(g_pixel);
+    float2 sub = at - round(at * g_vpos_scale) / g_vpos_scale;
+    float2 back = ddx_fine(uv) * sub.x + ddy_fine(uv) * sub.y;
+    float2 title = floor((uv - back) * size / s);
+    return (title * s + 0.5) / size + back;
+}
+)";
+
 const char* kPreludeEnd = R"(    float4 g_clip[6];
     int g_base_vertex;
     float g_input_shift;
+    uint g_resolved_ps;
+    float g_resolve_shift;
     uint4 g_vs_samplers[8];
     uint4 g_ps_samplers[8];
+    uint g_point_ps;
 };
 
 static float4 r[64];
@@ -466,6 +480,7 @@ private:
 
     std::string Source(const Alu& a, int n, bool force_const);
     std::string VectorExpr(const Alu& a);
+    bool FetchedSource(const Alu& a, int n) const;
     std::string CompareHook(const Alu& a);
     std::string Sampler(uint32_t t) const;
     std::string ScalarExpr(const Alu& a);
@@ -489,6 +504,7 @@ private:
     uint32_t coords_kept_ = 0;  // textures whose fetches keep their coordinates in g_tc<i>
     bool weighted_ = false;     // a getWeights of a flagged texture came before
     bool hooked_ = false;       // ShaderHooks::Compare replaced a compare
+    bool resolve_fetches_ = false;  // pixel: 2D fetches that may read a resolve
 };
 
 std::string Translator::Reg(uint32_t index, bool rel) const {
@@ -525,17 +541,30 @@ std::string Translator::Sampler(uint32_t t) const {
     return F("g_samplers[g_%s_samplers[%u].%c]", Pixel() ? "ps" : "vs", (t & 31) / 4, "xyzw"[t % 4]);
 }
 
-// a CompareSite handed to ShaderHooks::Compare, empty when it is none: s1 one value, s2 the fetches' register as read
+// source n is a register the fetches of a flagged texture wrote, as read
+bool Translator::FetchedSource(const Alu& a, int n) const {
+    return a.IsReg(n) && !(a.Reg(n) & 0xC0) && !a.Negate(n) && fetched_[a.Reg(n) & 63];
+}
+
+// source n reads one component in all four
+bool OneComponent(const Alu& a, int n) {
+    uint32_t swizzle = a.Swizzle(n);
+    for (int i = 1; i < 4; i++) {
+        if (((Bits(swizzle, 2 * i, 2) + i) & 3) != Bits(swizzle, 0, 2)) return false;
+    }
+    return true;
+}
+
+// a CompareSite handed to ShaderHooks::Compare, empty when it is none: s1 one value and s2 the fetches' register as
+// read, or flipped, s1 the fetches and s2 the value
 std::string Translator::CompareHook(const Alu& a) {
     uint32_t op = a.VectorOp();
     if (!Pixel() || !weighted_ || (op != kSetGt && op != kSetGte)) return {};
-    if (!a.IsReg(2) || (a.Reg(2) & 0xC0) || a.Negate(2) || !fetched_[a.Reg(2) & 63]) return {};
-    uint32_t swizzle = a.Swizzle(1);
-    for (int i = 1; i < 4; i++) {
-        if (((Bits(swizzle, 2 * i, 2) + i) & 3) != Bits(swizzle, 0, 2)) return {};
-    }
-    uint32_t t = fetched_[a.Reg(2) & 63] - 1u;
-    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), "s1.x"};
+    bool flipped = FetchedSource(a, 1) && OneComponent(a, 2);
+    if (!flipped && !(FetchedSource(a, 2) && OneComponent(a, 1))) return {};
+    int fetches = flipped ? 1 : 2;
+    uint32_t t = fetched_[a.Reg(fetches) & 63] - 1u;
+    CompareSite site{t, opt_.tex_flags[t], Sampler(t), F("g_tc%u", t), flipped ? "s2.x" : "s1.x", flipped};
     std::string hooked = Hooks().Compare(site);
     hooked_ = hooked_ || !hooked.empty();
     return hooked;
@@ -821,21 +850,32 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         if (cube) Line("float2 uv = tc.xy;");
         else if (dim == kDim1D) Line("float2 uv = float2(tc.x, 0.5);");
         else Line(F("%s uv = tc.%s;", uvt, (volume || stacked) ? "xyz" : "xy"));
-        if (stacked) {
-            if (f.Unnormalized()) Line("uv.xy /= size.xy;");
-            else Line("uv.z *= size.z;");
-        } else if (f.Unnormalized() && !cube) {
-            Line("uv /= size;");
-        }
         int32_t ox = f.Offset(0);
         int32_t oy = f.Offset(1);
         int32_t oz = f.Offset(2);
-        if (!cube && (ox || oy || oz)) {
+        // a resolve holds s host texels per title texel: coordinates and offsets in title texels, and its texel i
+        // read (s - 1) / 2 back, where the console's texel i would be
+        bool planar = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31] && !stacked);
+        if (Pixel() && planar && t < 32) {
+            resolve_fetches_ = true;
+            Line(F("float h = (g_resolved_ps >> %u & 1) ? g_resolve_shift : 0;", t));
+            if (f.Unnormalized()) Line("uv *= (2 * h + 1) / size;");
+            if (ox || oy) Line(F("uv += float2(%d, %d) * 0.5 * (2 * h + 1) / size;", ox, oy));
+            Line(F("uv = (g_point_ps >> %u & 1) ? PointTexel(uv, size, 2 * h + 1) : uv - h / size;", t));
+        } else {
             if (stacked) {
-                Line(F("uv += float3(float2(%d, %d) * 0.5 / size.xy, %d * 0.5);", ox, oy, oz));
-            } else {
-                Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
-                            : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+                if (f.Unnormalized()) Line("uv.xy /= size.xy;");
+                else Line("uv.z *= size.z;");
+            } else if (f.Unnormalized() && !cube) {
+                Line("uv /= size;");
+            }
+            if (!cube && (ox || oy || oz)) {
+                if (stacked) {
+                    Line(F("uv += float3(float2(%d, %d) * 0.5 / size.xy, %d * 0.5);", ox, oy, oz));
+                } else {
+                    Line(volume ? F("uv += float3(%d, %d, %d) * 0.5 / size;", ox, oy, oz)
+                                : F("uv += float2(%d, %d) * 0.5 / size;", ox, oy));
+                }
             }
         }
         std::string at = cube ? "CubeDir(tc)" : (stacked ? "float3(uv.xy, floor(uv.z))" : "uv");
@@ -864,7 +904,8 @@ void Translator::EmitTextureFetch(const Fetch& f) {
         }
         Line("float4 ft = " + fetch + ";");
         if (Dxbc() && op == kTextureFetch) Line(F("ft = Swizzled(ft, %u);", t));
-        bool flagged = Pixel() && dim == kDim2D && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
+        bool plane = dim == kDim2D || (dim == kDim3D && opt_.flat[t & 31]);
+        bool flagged = Pixel() && plane && !f.Unnormalized() && t < 32 && opt_.tex_flags[t];
         weighted_ = weighted_ || (flagged && op == kGetWeights);
         if (!f.DstRel()) fetched_[f.Dst() & 63] = flagged && op == kTextureFetch ? uint8_t(t + 1) : 0;
         if (flagged && op == kTextureFetch) {
@@ -1074,7 +1115,9 @@ void CommitAlu() {
     for (uint32_t i = 0; i < 32; i++) {
         if (coords_kept_ >> i & 1) s += F("static float3 g_tc%u;\n", i);
     }
-    if (hooked_) s += "static float2 g_pixel;\n" + Hooks().Helpers();
+    if (hooked_ || resolve_fetches_) s += "static float2 g_pixel;\n";
+    if (hooked_) s += Hooks().Helpers();
+    if (resolve_fetches_) s += kPointTexel;
     for (uint32_t i = 0; i < info_.textures.size(); i++) {
         static const char* kTypes[4] = {"Texture2D", "Texture2D", "Texture3D", "TextureCube"};
         const char* type = opt_.stacked[i & 31]
@@ -1147,7 +1190,7 @@ POut main(PIn i) {
         s += "    float2 vpos = max(i.pos.xy * g_vpos_scale - 0.5, 0.0);\n";
         s += F("    r[%d] = float4(i.front ? vpos.x : -vpos.x, vpos.y, 0, 0);\n", opt_.vpos_reg & 63);
     }
-    if (hooked_) s += "    g_pixel = i.pos.xy;\n";
+    if (hooked_ || resolve_fetches_) s += "    g_pixel = i.pos.xy;\n";
     s += "    Run();\n";
     s += Hooks().Output();
     if (opt_.alpha_test) {
